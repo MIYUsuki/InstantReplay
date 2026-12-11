@@ -1,0 +1,23 @@
+# Build outputs
+build/
+out/
+cmake-build-*/
+.vs/
+*.obj
+*.pdb
+*.ilk
+*.exe
+*.lib
+*.dll
+*.exp
+
+# Runtime config & captured replays
+InstantReplay.ini
+*.mp4
+Replays/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.user
+*.suo
