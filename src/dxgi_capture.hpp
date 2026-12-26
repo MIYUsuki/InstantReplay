@@ -13,6 +13,7 @@ struct MonitorInfo {
     UINT outputIndex = 0;
     UINT vendorId = 0;
     LUID adapterLuid{};
+    HMONITOR hMonitor = nullptr;
     std::wstring adapterName;
     std::wstring deviceName;
     int width = 0;
@@ -24,10 +25,10 @@ std::vector<MonitorInfo> EnumerateMonitors();
 
 class DxgiCapture {
 public:
-    DxgiCapture() = default;
+    DxgiCapture();
     ~DxgiCapture();
 
-    bool Initialize(int monitorIndex, OutputResolution targetRes, std::wstring& errOut);
+    bool Initialize(int monitorIndex, OutputResolution targetRes, std::wstring& errOut, bool forceWgc = false);
     void Shutdown();
 
     // Captures a frame (or reuses the last frame if desktop is static within timeoutMs),
@@ -45,13 +46,22 @@ public:
     int GetOutputWidth() const { return outputWidth_; }
     int GetOutputHeight() const { return outputHeight_; }
     const MonitorInfo& GetMonitorInfo() const { return monitor_; }
+    UINT GetDeviceVendorId() const { return deviceVendorId_; }
+    bool IsUsingWgc() const { return useWgc_; }
 
 private:
-    bool InitDuplication(std::wstring& errOut);
+    struct WgcState;
+    bool InitDuplication(std::wstring& errOut, HRESULT& outHr);
+    bool InitWgc(std::wstring& errOut);
+    void ShutdownWgc();
+    bool AcquireWgcFrame(bool& outNewDesktopFrame);
     bool InitVideoProcessor(std::wstring& errOut);
     void ReleaseDuplication();
 
     MonitorInfo monitor_{};
+    UINT deviceVendorId_ = 0;
+    bool useWgc_ = false;
+    std::unique_ptr<WgcState> wgc_;
     OutputResolution targetRes_ = OutputResolution::Native;
     int captureWidth_ = 0;
     int captureHeight_ = 0;

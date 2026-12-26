@@ -17,6 +17,7 @@ struct EngineStats {
     bool saving = false;
     bool isHardwareEncoder = false;
     bool isZeroCopyGpu = false;
+    bool isWgcCapture = false;
     int outputWidth = 0;
     int outputHeight = 0;
     double captureFps = 0.0;
@@ -39,7 +40,7 @@ public:
     ReplayEngine();
     ~ReplayEngine();
 
-    bool Start(const AppConfig& cfg, std::wstring& errOut);
+    bool Start(const AppConfig& cfg, std::wstring& errOut, bool forceWgc = false);
     void Stop();
 
     bool IsRunning() const { return running_.load(); }

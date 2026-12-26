@@ -2,9 +2,25 @@
 
 #include <d3d10.h>
 #include <dxgi1_5.h>
+#include <inspectable.h>
+#include <roapi.h>
+#include <windows.foundation.h>
+#include <windows.graphics.capture.h>
+#include <windows.graphics.capture.interop.h>
+#include <windows.graphics.directx.direct3d11.h>
+#include <windows.graphics.directx.direct3d11.interop.h>
+#include <wrl/wrappers/corewrappers.h>
+
 #include <algorithm>
 
 namespace ir {
+
+struct DxgiCapture::WgcState {
+    ComPtr<ABI::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice> device;
+    ComPtr<ABI::Windows::Graphics::Capture::IGraphicsCaptureItem> item;
+    ComPtr<ABI::Windows::Graphics::Capture::IDirect3D11CaptureFramePool> framePool;
+    ComPtr<ABI::Windows::Graphics::Capture::IGraphicsCaptureSession> session;
+};
 
 std::vector<MonitorInfo> EnumerateMonitors() {
     std::vector<MonitorInfo> list;
@@ -31,6 +47,7 @@ std::vector<MonitorInfo> EnumerateMonitors() {
             info.outputIndex = oi;
             info.vendorId = ad.VendorId;
             info.adapterLuid = ad.AdapterLuid;
+            info.hMonitor = od.Monitor;
             info.adapterName = ad.Description;
             info.deviceName = od.DeviceName;
             info.width = od.DesktopCoordinates.right - od.DesktopCoordinates.left;
@@ -41,11 +58,14 @@ std::vector<MonitorInfo> EnumerateMonitors() {
     return list;
 }
 
+DxgiCapture::DxgiCapture() = default;
+
 DxgiCapture::~DxgiCapture() {
     Shutdown();
 }
 
 void DxgiCapture::Shutdown() {
+    ShutdownWgc();
     ReleaseDuplication();
     nv12Staging_.Reset();
     for (int i = 0; i < kNv12PoolSize; ++i) {
@@ -63,13 +83,30 @@ void DxgiCapture::Shutdown() {
     context_.Reset();
     device_.Reset();
     hasDesktopFrame_ = false;
+    useWgc_ = false;
+    deviceVendorId_ = 0;
+}
+
+void DxgiCapture::ShutdownWgc() {
+    if (wgc_) {
+        if (wgc_->session) {
+            ComPtr<ABI::Windows::Foundation::IClosable> c;
+            if (SUCCEEDED(wgc_->session.As(&c))) c->Close();
+        }
+        if (wgc_->framePool) {
+            ComPtr<ABI::Windows::Foundation::IClosable> c;
+            if (SUCCEEDED(wgc_->framePool.As(&c))) c->Close();
+        }
+        wgc_.reset();
+    }
+    useWgc_ = false;
 }
 
 void DxgiCapture::ReleaseDuplication() {
     duplication_.Reset();
 }
 
-bool DxgiCapture::Initialize(int monitorIndex, OutputResolution targetRes, std::wstring& errOut) {
+bool DxgiCapture::Initialize(int monitorIndex, OutputResolution targetRes, std::wstring& errOut, bool forceWgc) {
     Shutdown();
     targetRes_ = targetRes;
 
@@ -136,9 +173,56 @@ bool DxgiCapture::Initialize(int monitorIndex, OutputResolution targetRes, std::
     if (SUCCEEDED(device_.As(&mt))) {
         mt->SetMultithreadProtected(TRUE);
     }
+    deviceVendorId_ = monitor_.vendorId;
 
     captureWidth_ = monitor_.width;
     captureHeight_ = monitor_.height;
+
+    // Try DXGI Desktop Duplication first; on cross-GPU / Optimus / GpuPreference mismatch (0x887A0004)
+    // or access errors, automatically fall back to Windows.Graphics.Capture (WGC) on GPU!
+    std::wstring duplErr;
+    HRESULT duplHr = S_OK;
+    if (forceWgc || !InitDuplication(duplErr, duplHr)) {
+        if (forceWgc) {
+            duplHr = DXGI_ERROR_UNSUPPORTED;
+            duplErr = L"forced WGC";
+        }
+        LogDebug(L"DXGI DuplicateOutput failed (" + FormatHResult(duplHr) + L"), falling back to Windows.Graphics.Capture (WGC)");
+
+        // On DXGI_ERROR_UNSUPPORTED (0x887A0004, typically Windows Graphics Preference forcing a different GPU),
+        // create the D3D11 device on the process's preferred hardware adapter so WGC + VideoProcessor + QSV/NVENC
+        // run zero-copy on the exact GPU the user assigned!
+        if (duplHr == DXGI_ERROR_UNSUPPORTED) {
+            ComPtr<ID3D11Device> prefDev;
+            ComPtr<ID3D11DeviceContext> prefCtx;
+            D3D_FEATURE_LEVEL prefLvl{};
+            if (SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags,
+                                            levels, ARRAYSIZE(levels), D3D11_SDK_VERSION,
+                                            &prefDev, &prefLvl, &prefCtx))) {
+                ComPtr<ID3D10Multithread> pmt;
+                if (SUCCEEDED(prefDev.As(&pmt))) pmt->SetMultithreadProtected(TRUE);
+                device_ = prefDev;
+                context_ = prefCtx;
+                ComPtr<IDXGIDevice> dxgiDev;
+                ComPtr<IDXGIAdapter> prefAd;
+                if (SUCCEEDED(device_.As(&dxgiDev)) && SUCCEEDED(dxgiDev->GetAdapter(&prefAd))) {
+                    DXGI_ADAPTER_DESC adDesc{};
+                    if (SUCCEEDED(prefAd->GetDesc(&adDesc))) {
+                        deviceVendorId_ = adDesc.VendorId;
+                    }
+                }
+            }
+        }
+
+        std::wstring wgcErr;
+        if (!InitWgc(wgcErr)) {
+            errOut = duplErr + L"\nWGC 自动回退也失败: " + wgcErr;
+            if (duplHr == DXGI_ERROR_UNSUPPORTED) {
+                errOut += L"\n提示: 检测到跨显卡冲突，请在 Windows 设置 → 系统 → 屏幕 → 显示卡 中将 InstantReplay 设为「让 Windows 决定」。";
+            }
+            return false;
+        }
+    }
 
     // Compute output resolution (always even dimensions for NV12 / H.264 / HEVC / AV1).
     int outW = captureWidth_;
@@ -155,16 +239,13 @@ bool DxgiCapture::Initialize(int monitorIndex, OutputResolution targetRes, std::
     outputWidth_ = std::max(64, outW & ~1);
     outputHeight_ = std::max(64, outH & ~1);
 
-    if (!InitDuplication(errOut)) {
-        return false;
-    }
     if (!InitVideoProcessor(errOut)) {
         return false;
     }
     return true;
 }
 
-bool DxgiCapture::InitDuplication(std::wstring& errOut) {
+bool DxgiCapture::InitDuplication(std::wstring& errOut, HRESULT& outHr) {
     ReleaseDuplication();
     SetThreadPerMonitorV2Dpi();
 
@@ -204,6 +285,7 @@ bool DxgiCapture::InitDuplication(std::wstring& errOut) {
             CloseDesktop(desk);
         }
     }
+    outHr = hr;
     if (FAILED(hr)) {
         errOut = L"DXGI DuplicateOutput 失败 (请确认未在远程桌面/锁屏环境): " + FormatHResult(hr);
         return false;
@@ -216,6 +298,155 @@ bool DxgiCapture::InitDuplication(std::wstring& errOut) {
         captureHeight_ = static_cast<int>(duplDesc.ModeDesc.Height);
     }
     return true;
+}
+
+bool DxgiCapture::InitWgc(std::wstring& errOut) {
+    ShutdownWgc();
+    if (!monitor_.hMonitor || !device_) {
+        errOut = L"显示器句柄无效。";
+        return false;
+    }
+
+    // Ensure WinRT runtime is initialized on either MTA or STA (UI) threads.
+    HRESULT hrRo = RoInitialize(RO_INIT_MULTITHREADED);
+    if (hrRo == RPC_E_CHANGED_MODE) {
+        hrRo = RoInitialize(RO_INIT_SINGLETHREADED);
+    }
+
+    ComPtr<IDXGIDevice> dxgiDev;
+    HRESULT hr = device_.As(&dxgiDev);
+    if (FAILED(hr)) {
+        errOut = L"QueryInterface(IDXGIDevice) 失败: " + FormatHResult(hr);
+        return false;
+    }
+
+    ComPtr<IInspectable> inspDev;
+    hr = CreateDirect3D11DeviceFromDXGIDevice(dxgiDev.Get(), &inspDev);
+    if (FAILED(hr)) {
+        errOut = L"CreateDirect3D11DeviceFromDXGIDevice 失败: " + FormatHResult(hr);
+        return false;
+    }
+
+    auto state = std::make_unique<WgcState>();
+    hr = inspDev.As(&state->device);
+    if (FAILED(hr)) {
+        errOut = L"转换 WinRT IDirect3DDevice 失败: " + FormatHResult(hr);
+        return false;
+    }
+
+    using Microsoft::WRL::Wrappers::HStringReference;
+    ComPtr<IGraphicsCaptureItemInterop> itemInterop;
+    hr = RoGetActivationFactory(
+        HStringReference(RuntimeClass_Windows_Graphics_Capture_GraphicsCaptureItem).Get(),
+        IID_PPV_ARGS(&itemInterop));
+    if (FAILED(hr)) {
+        errOut = L"获取 GraphicsCaptureItem 工厂失败 (需要 Windows 10 1903+): " + FormatHResult(hr);
+        return false;
+    }
+
+    hr = itemInterop->CreateForMonitor(monitor_.hMonitor, IID_PPV_ARGS(&state->item));
+    if (FAILED(hr)) {
+        errOut = L"CreateForMonitor 失败: " + FormatHResult(hr);
+        return false;
+    }
+
+    ABI::Windows::Graphics::SizeInt32 itemSize{ captureWidth_, captureHeight_ };
+    if (SUCCEEDED(state->item->get_Size(&itemSize)) && itemSize.Width > 0 && itemSize.Height > 0) {
+        captureWidth_ = itemSize.Width;
+        captureHeight_ = itemSize.Height;
+    }
+
+    ComPtr<ABI::Windows::Graphics::Capture::IDirect3D11CaptureFramePoolStatics2> poolStatics2;
+    hr = RoGetActivationFactory(
+        HStringReference(RuntimeClass_Windows_Graphics_Capture_Direct3D11CaptureFramePool).Get(),
+        IID_PPV_ARGS(&poolStatics2));
+    if (FAILED(hr)) {
+        errOut = L"获取 Direct3D11CaptureFramePoolStatics2 失败 (需要 Windows 10 2004+): " + FormatHResult(hr);
+        return false;
+    }
+
+    hr = poolStatics2->CreateFreeThreaded(
+        state->device.Get(),
+        ABI::Windows::Graphics::DirectX::DirectXPixelFormat_B8G8R8A8UIntNormalized,
+        2,
+        itemSize,
+        &state->framePool);
+    if (FAILED(hr)) {
+        errOut = L"CreateFreeThreaded FramePool 失败: " + FormatHResult(hr);
+        return false;
+    }
+
+    hr = state->framePool->CreateCaptureSession(state->item.Get(), &state->session);
+    if (FAILED(hr)) {
+        errOut = L"CreateCaptureSession 失败: " + FormatHResult(hr);
+        return false;
+    }
+
+    // Best-effort: enable cursor capture and hide Windows 11 yellow capture border.
+    ComPtr<ABI::Windows::Graphics::Capture::IGraphicsCaptureSession2> sess2;
+    if (SUCCEEDED(state->session.As(&sess2))) {
+        sess2->put_IsCursorCaptureEnabled(TRUE);
+    }
+    ComPtr<ABI::Windows::Graphics::Capture::IGraphicsCaptureSession3> sess3;
+    if (SUCCEEDED(state->session.As(&sess3))) {
+        sess3->put_IsBorderRequired(FALSE);
+    }
+
+    hr = state->session->StartCapture();
+    if (FAILED(hr)) {
+        errOut = L"WGC StartCapture 失败: " + FormatHResult(hr);
+        return false;
+    }
+
+    wgc_ = std::move(state);
+    useWgc_ = true;
+    LogDebug(L"Windows.Graphics.Capture (WGC) fallback activated cleanly.");
+    return true;
+}
+
+bool DxgiCapture::AcquireWgcFrame(bool& outNewDesktopFrame) {
+    outNewDesktopFrame = false;
+    if (!wgc_ || !wgc_->framePool) return false;
+
+    // Drain queued frames and keep the newest frame for lowest capture latency.
+    ComPtr<ABI::Windows::Graphics::Capture::IDirect3D11CaptureFrame> latest;
+    for (;;) {
+        ComPtr<ABI::Windows::Graphics::Capture::IDirect3D11CaptureFrame> next;
+        HRESULT hr = wgc_->framePool->TryGetNextFrame(&next);
+        if (FAILED(hr) || !next) break;
+        if (latest) {
+            ComPtr<ABI::Windows::Foundation::IClosable> c;
+            if (SUCCEEDED(latest.As(&c))) c->Close();
+        }
+        latest = next;
+    }
+
+    if (latest) {
+        ComPtr<ABI::Windows::Graphics::DirectX::Direct3D11::IDirect3DSurface> surf;
+        if (SUCCEEDED(latest->get_Surface(&surf)) && surf) {
+            ComPtr<Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess> access;
+            ComPtr<ID3D11Texture2D> frameTex;
+            if (SUCCEEDED(surf.As(&access)) && SUCCEEDED(access->GetInterface(IID_PPV_ARGS(&frameTex))) && frameTex) {
+                D3D11_TEXTURE2D_DESC td{};
+                frameTex->GetDesc(&td);
+                if (static_cast<int>(td.Width) == captureWidth_ && static_cast<int>(td.Height) == captureHeight_) {
+                    context_->CopyResource(lastDesktopBgra_.Get(), frameTex.Get());
+                } else {
+                    D3D11_BOX box{ 0, 0, 0,
+                                   std::min<UINT>(td.Width, static_cast<UINT>(captureWidth_)),
+                                   std::min<UINT>(td.Height, static_cast<UINT>(captureHeight_)),
+                                   1 };
+                    context_->CopySubresourceRegion(lastDesktopBgra_.Get(), 0, 0, 0, 0, frameTex.Get(), 0, &box);
+                }
+                hasDesktopFrame_ = true;
+                outNewDesktopFrame = true;
+            }
+        }
+        ComPtr<ABI::Windows::Foundation::IClosable> c;
+        if (SUCCEEDED(latest.As(&c))) c->Close();
+    }
+
+    return hasDesktopFrame_;
 }
 
 bool DxgiCapture::InitVideoProcessor(std::wstring& errOut) {
@@ -324,45 +555,54 @@ bool DxgiCapture::InitVideoProcessor(std::wstring& errOut) {
 
 bool DxgiCapture::AcquireNv12Frame(UINT timeoutMs, ComPtr<ID3D11Texture2D>& outNv12Tex, bool& outNewDesktopFrame) {
     outNewDesktopFrame = false;
-    if (!duplication_) {
-        std::wstring err;
-        if (!InitDuplication(err)) {
-            Sleep(50);
-            return hasDesktopFrame_; // Keep repeating last frame if we already have one
-        }
-    }
 
-    DXGI_OUTDUPL_FRAME_INFO frameInfo{};
-    ComPtr<IDXGIResource> desktopRes;
-    HRESULT hr = duplication_->AcquireNextFrame(timeoutMs, &frameInfo, &desktopRes);
-
-    if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
-        if (!hasDesktopFrame_) {
-            return false; // Wait until we have at least one valid desktop image
+    if (useWgc_) {
+        if (!AcquireWgcFrame(outNewDesktopFrame)) {
+            return false;
         }
-    } else if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
-        ReleaseDuplication();
-        std::wstring err;
-        InitDuplication(err);
-        if (!hasDesktopFrame_) return false;
-    } else if (SUCCEEDED(hr)) {
-        ComPtr<ID3D11Texture2D> desktopTex;
-        if (SUCCEEDED(desktopRes.As(&desktopTex))) {
-            D3D11_TEXTURE2D_DESC td{};
-            desktopTex->GetDesc(&td);
-            if (static_cast<int>(td.Width) == captureWidth_ && static_cast<int>(td.Height) == captureHeight_) {
-                context_->CopyResource(lastDesktopBgra_.Get(), desktopTex.Get());
-                hasDesktopFrame_ = true;
-                outNewDesktopFrame = true;
+    } else {
+        if (!duplication_) {
+            std::wstring err;
+            HRESULT hrInit = S_OK;
+            if (!InitDuplication(err, hrInit)) {
+                Sleep(50);
+                return hasDesktopFrame_; // Keep repeating last frame if we already have one
             }
         }
-        duplication_->ReleaseFrame();
-    } else {
-        return false;
-    }
 
-    if (!hasDesktopFrame_) {
-        return false;
+        DXGI_OUTDUPL_FRAME_INFO frameInfo{};
+        ComPtr<IDXGIResource> desktopRes;
+        HRESULT hr = duplication_->AcquireNextFrame(timeoutMs, &frameInfo, &desktopRes);
+
+        if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+            if (!hasDesktopFrame_) {
+                return false; // Wait until we have at least one valid desktop image
+            }
+        } else if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+            ReleaseDuplication();
+            std::wstring err;
+            HRESULT hrInit = S_OK;
+            InitDuplication(err, hrInit);
+            if (!hasDesktopFrame_) return false;
+        } else if (SUCCEEDED(hr)) {
+            ComPtr<ID3D11Texture2D> desktopTex;
+            if (SUCCEEDED(desktopRes.As(&desktopTex))) {
+                D3D11_TEXTURE2D_DESC td{};
+                desktopTex->GetDesc(&td);
+                if (static_cast<int>(td.Width) == captureWidth_ && static_cast<int>(td.Height) == captureHeight_) {
+                    context_->CopyResource(lastDesktopBgra_.Get(), desktopTex.Get());
+                    hasDesktopFrame_ = true;
+                    outNewDesktopFrame = true;
+                }
+            }
+            duplication_->ReleaseFrame();
+        } else {
+            return false;
+        }
+
+        if (!hasDesktopFrame_) {
+            return false;
+        }
     }
 
     // Run GPU-only BGRA -> NV12 conversion & scaling into the next texture in the pool.
@@ -379,7 +619,7 @@ bool DxgiCapture::AcquireNv12Frame(UINT timeoutMs, ComPtr<ID3D11Texture2D>& outN
     stream.Enable = TRUE;
     stream.pInputSurface = bgraInputView_.Get();
 
-    hr = videoContext_->VideoProcessorBlt(videoProcessor_.Get(), nv12OutViews_[idx].Get(), 0, 1, &stream);
+    HRESULT hr = videoContext_->VideoProcessorBlt(videoProcessor_.Get(), nv12OutViews_[idx].Get(), 0, 1, &stream);
     if (FAILED(hr)) {
         return false;
     }

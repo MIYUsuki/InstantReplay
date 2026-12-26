@@ -40,6 +40,7 @@ target_link_libraries(replay_core PUBLIC
     shlwapi
     shcore
     psapi
+    runtimeobject
 )
 
 add_executable(InstantReplay WIN32

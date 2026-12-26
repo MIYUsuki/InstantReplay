@@ -30,7 +30,7 @@ void ReplayEngine::UpdateAudioVolumes(int sysVolumePct, int micVolumePct) {
     micAudio_.SetVolumePct(micVolumePct);
 }
 
-bool ReplayEngine::Start(const AppConfig& cfg, std::wstring& errOut) {
+bool ReplayEngine::Start(const AppConfig& cfg, std::wstring& errOut, bool forceWgc) {
     Stop();
     cfg_ = cfg;
     warningMsg_.clear();
@@ -42,7 +42,7 @@ bool ReplayEngine::Start(const AppConfig& cfg, std::wstring& errOut) {
     sysAudioRing_.SetMaxDurationSec(cfg_.replayDurationSec);
     micAudioRing_.SetMaxDurationSec(cfg_.replayDurationSec);
 
-    if (!dxgi_.Initialize(cfg_.monitorIndex, cfg_.resolution, errOut)) {
+    if (!dxgi_.Initialize(cfg_.monitorIndex, cfg_.resolution, errOut, forceWgc)) {
         return false;
     }
 
@@ -55,7 +55,7 @@ bool ReplayEngine::Start(const AppConfig& cfg, std::wstring& errOut) {
     encCfg.fps = cfg_.fps;
     encCfg.bitrateMbps = cfg_.videoBitrateMbps;
     encCfg.keyframeIntervalSec = cfg_.keyframeIntervalSec;
-    encCfg.captureAdapterVendorId = dxgi_.GetMonitorInfo().vendorId;
+    encCfg.captureAdapterVendorId = dxgi_.GetDeviceVendorId();
 
     encodedFrameCounter_.store(0);
     auto onVideoPacket = [this](EncodedPacket&& pkt) {
@@ -278,6 +278,7 @@ EngineStats ReplayEngine::GetStats() const {
     s.saving = saving_.load();
     s.isHardwareEncoder = videoEnc_.IsHardwareActive();
     s.isZeroCopyGpu = videoEnc_.UsesZeroCopyGpu();
+    s.isWgcCapture = dxgi_.IsUsingWgc();
     s.outputWidth = dxgi_.GetOutputWidth();
     s.outputHeight = dxgi_.GetOutputHeight();
     s.captureFps = captureFps_.load();

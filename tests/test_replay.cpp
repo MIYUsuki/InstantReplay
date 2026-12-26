@@ -99,7 +99,8 @@ static bool VerifyMp4File(const std::wstring& path, int expectedAudioStreams, in
     return outVideoFrames > 10;
 }
 
-static bool RunAudioModeCase(const char* label, ir::AudioTrackMode mode, int expectedAudioTracks, const std::wstring& outFile) {
+static bool RunAudioModeCase(const char* label, ir::AudioTrackMode mode, int expectedAudioTracks,
+                             const std::wstring& outFile, bool forceWgc = false) {
     printf("\n=== TEST CASE: %s ===\n", label);
     ir::AppConfig cfg;
     cfg.replayDurationSec = 5;
@@ -116,12 +117,16 @@ static bool RunAudioModeCase(const char* label, ir::AudioTrackMode mode, int exp
 
     ir::ReplayEngine engine;
     std::wstring err;
-    if (!engine.Start(cfg, err)) {
+    if (!engine.Start(cfg, err, forceWgc)) {
         printf("  Start FAILED: %s\n", ir::WideToUtf8(err).c_str());
         return false;
     }
 
     Sleep(2500);
+    auto st = engine.GetStats();
+    printf("  Running: Enc=%s (HW=%d ZC=%d WGC=%d) | CapFPS=%.1f EncFPS=%.1f\n",
+           ir::WideToUtf8(st.activeEncoderName).c_str(), st.isHardwareEncoder, st.isZeroCopyGpu, st.isWgcCapture,
+           st.captureFps, st.encodedFps);
     auto saveRes = engine.SaveReplaySync(outFile);
     engine.Stop();
 
@@ -159,10 +164,13 @@ int main() {
     bool ok3 = RunAudioModeCase("DualOnly (2 audio tracks: Sys + Mic)",
                                 ir::AudioTrackMode::DualOnly, 2,
                                 L"d:\\ANTIGRAVITY\\InstantReplay\\build\\test_dual_only.mp4");
+    bool ok4 = RunAudioModeCase("WGC Fallback (Cross-GPU / 0x887A0004 simulation)",
+                                ir::AudioTrackMode::MixPlusDual, 3,
+                                L"d:\\ANTIGRAVITY\\InstantReplay\\build\\test_wgc_fallback.mp4", true);
 
-    printf("\nSUMMARY: MixPlusDual=%d MixOnly=%d DualOnly=%d\n", ok1, ok2, ok3);
+    printf("\nSUMMARY: MixPlusDual=%d MixOnly=%d DualOnly=%d WGC=%d\n", ok1, ok2, ok3, ok4);
 
     MFShutdown();
     CoUninitialize();
-    return (ok1 && ok2 && ok3) ? 0 : 1;
+    return (ok1 && ok2 && ok3 && ok4) ? 0 : 1;
 }

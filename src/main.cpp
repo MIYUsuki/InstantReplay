@@ -9,11 +9,14 @@
 #include <commctrl.h>
 #include <dwmapi.h>
 #include <mfapi.h>
+#include <mmsystem.h>
 #include <shellapi.h>
 #include <shobjidl.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
+#include <thread>
 
 namespace {
 
@@ -141,6 +144,90 @@ int GetEditInt(HWND parent, int id, int fallback) {
     std::wstring s = GetEditText(parent, id);
     if (s.empty()) return fallback;
     return _wtoi(s.c_str());
+}
+
+// Plays a crisp built-in synthesized chime directly via waveOut (process's own audio session),
+// completely independent of Windows "System Sounds" mixer mute or sound scheme.
+void PlaySaveChime(bool success) {
+    static std::atomic<bool> s_playing{ false };
+    bool expected = false;
+    if (!s_playing.compare_exchange_strong(expected, true)) {
+        return;
+    }
+
+    std::thread([success]() {
+        constexpr DWORD kRate = 48000;
+        constexpr double kTwoPi = 6.283185307179586;
+
+        struct Note {
+            double startSec;
+            double durSec;
+            double freqHz;
+            double amp;
+        };
+        const std::vector<Note> notes = success
+            ? std::vector<Note>{
+                { 0.00, 0.13, 880.0,  0.26 }, // A5
+                { 0.08, 0.22, 1318.5, 0.30 }, // E6 (bright crisp ascending chime)
+            }
+            : std::vector<Note>{
+                { 0.00, 0.13, 440.0,  0.26 }, // A4
+                { 0.11, 0.20, 311.1,  0.28 }, // D#4 (gentle descending alert)
+            };
+
+        const double totalSec = 0.32;
+        const size_t totalSamples = static_cast<size_t>(kRate * totalSec);
+        std::vector<int16_t> pcm(totalSamples * 2, 0);
+
+        for (size_t i = 0; i < totalSamples; ++i) {
+            const double t = static_cast<double>(i) / static_cast<double>(kRate);
+            double sample = 0.0;
+            for (const auto& n : notes) {
+                if (t < n.startSec || t > n.startSec + n.durSec) continue;
+                const double lt = t - n.startSec;
+                const double attack = std::min(1.0, lt / 0.008);
+                const double decay = std::exp(-lt * (success ? 13.0 : 9.0));
+                const double env = attack * decay;
+                const double wave = std::sin(kTwoPi * n.freqHz * lt)
+                                  + 0.18 * std::sin(kTwoPi * n.freqHz * 2.0 * lt);
+                sample += n.amp * env * wave;
+            }
+            int v = static_cast<int>(std::lround(std::clamp(sample, -1.0, 1.0) * 32767.0));
+            int16_t s16 = static_cast<int16_t>(std::clamp(v, -32768, 32767));
+            pcm[i * 2] = s16;
+            pcm[i * 2 + 1] = s16;
+        }
+
+        WAVEFORMATEX wfx{};
+        wfx.wFormatTag = WAVE_FORMAT_PCM;
+        wfx.nChannels = 2;
+        wfx.nSamplesPerSec = kRate;
+        wfx.wBitsPerSample = 16;
+        wfx.nBlockAlign = wfx.nChannels * (wfx.wBitsPerSample / 8);
+        wfx.nAvgBytesPerSec = wfx.nSamplesPerSec * wfx.nBlockAlign;
+
+        HANDLE doneEvt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        HWAVEOUT hwo = nullptr;
+        if (doneEvt && waveOutOpen(&hwo, WAVE_MAPPER, &wfx,
+                                   reinterpret_cast<DWORD_PTR>(doneEvt), 0, CALLBACK_EVENT) == MMSYSERR_NOERROR) {
+            WAVEHDR hdr{};
+            hdr.lpData = reinterpret_cast<LPSTR>(pcm.data());
+            hdr.dwBufferLength = static_cast<DWORD>(pcm.size() * sizeof(int16_t));
+            if (waveOutPrepareHeader(hwo, &hdr, sizeof(hdr)) == MMSYSERR_NOERROR) {
+                ResetEvent(doneEvt);
+                if (waveOutWrite(hwo, &hdr, sizeof(hdr)) == MMSYSERR_NOERROR) {
+                    const DWORD deadline = GetTickCount() + 1000;
+                    while (!(hdr.dwFlags & WHDR_DONE) && GetTickCount() < deadline) {
+                        WaitForSingleObject(doneEvt, 50);
+                    }
+                }
+                waveOutUnprepareHeader(hwo, &hdr, sizeof(hdr));
+            }
+            waveOutClose(hwo);
+        }
+        if (doneEvt) CloseHandle(doneEvt);
+        s_playing.store(false);
+    }).detach();
 }
 
 void ShowTrayBalloon(const std::wstring& title, const std::wstring& msg, DWORD infoFlags = NIIF_INFO) {
@@ -365,9 +452,10 @@ void UpdateStatusUi(HWND hwnd) {
 
     if (st.running) {
         wchar_t line1[512];
+        const wchar_t* capTag = st.isWgcCapture ? L"WGC " : L"";
         const wchar_t* pathTag = st.isZeroCopyGpu ? L"零拷贝 GPU" : (st.isHardwareEncoder ? L"硬件 GPU" : L"软件 CPU");
-        swprintf_s(line1, L"状态: ● 运行中 | %dx%d | 编码器: %ls [%ls]",
-                   st.outputWidth, st.outputHeight, st.activeEncoderName.c_str(), pathTag);
+        swprintf_s(line1, L"状态: ● 运行中 | %dx%d | 编码器: %ls [%ls%ls]",
+                   st.outputWidth, st.outputHeight, st.activeEncoderName.c_str(), capTag, pathTag);
         SetDlgItemTextW(hwnd, IDC_LBL_STATUS, line1);
 
         wchar_t line2[512];
@@ -663,13 +751,13 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                res->saveElapsedMs, res->outputPath.c_str());
                     g_app->lastSaveText = buf;
                     if (g_app->cfg.playSoundOnSave) {
-                        MessageBeep(MB_OK);
+                        PlaySaveChime(true);
                     }
                     ShowTrayBalloon(L"重放保存成功", buf, NIIF_INFO);
                 } else {
                     g_app->lastSaveText = L"保存失败: " + res->errorMessage;
                     if (g_app->cfg.playSoundOnSave) {
-                        MessageBeep(MB_ICONHAND);
+                        PlaySaveChime(false);
                     }
                     ShowTrayBalloon(L"重放保存失败", res->errorMessage, NIIF_ERROR);
                 }
