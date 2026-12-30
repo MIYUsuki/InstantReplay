@@ -28,6 +28,7 @@ struct EngineStats {
     std::wstring activeEncoderName;
     bool sysAudioActive = false;
     bool micAudioActive = false;
+    bool micMuted = false;
     std::wstring sysAudioDevice;
     std::wstring micAudioDevice;
     std::wstring warningMessage;
@@ -47,19 +48,24 @@ public:
     bool IsSaving() const { return saving_.load(); }
 
     void UpdateAudioVolumes(int sysVolumePct, int micVolumePct);
+    void UpdateMicDsp(int hpfHz, int noiseGateDb);
+    void SetMicMuted(bool muted);
+    bool ToggleMicMute();
+    bool IsMicMuted() const { return micAudio_.IsMuted(); }
     void SetSaveCallback(SaveCompleteCallback cb);
 
     // Asynchronous non-blocking save (for UI / global hotkey).
-    bool TriggerSaveAsync(const std::wstring& customOutputPath = L"");
+    // durationSecOverride > 0 slices only the last N seconds (e.g., short quick-save) from the existing ring buffer.
+    bool TriggerSaveAsync(const std::wstring& customOutputPath = L"", int durationSecOverride = 0);
 
     // Synchronous save (for automated tests).
-    ReplaySaveResult SaveReplaySync(const std::wstring& customOutputPath = L"");
+    ReplaySaveResult SaveReplaySync(const std::wstring& customOutputPath = L"", int durationSecOverride = 0);
 
     EngineStats GetStats() const;
 
 private:
     void VideoCaptureLoop();
-    ReplaySaveRequest BuildSaveRequest(const std::wstring& outputPath);
+    ReplaySaveRequest BuildSaveRequest(const std::wstring& outputPath, int durationSecOverride);
 
     AppConfig cfg_{};
     DxgiCapture dxgi_;

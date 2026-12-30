@@ -356,6 +356,8 @@ HRESULT WritePacket(IMFSinkWriter* writer,
 ReplaySaveResult SaveReplayToMp4(const ReplaySaveRequest& req) {
     ReplaySaveResult res;
     res.outputPath = req.outputPath;
+    res.gameName = req.gameName;
+    res.requestedDurationSec = req.requestedDurationSec;
     const int64_t tStart = Now100ns();
 
     if (!req.videoMediaType || req.videoPackets.empty()) {

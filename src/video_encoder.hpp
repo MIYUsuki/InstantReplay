@@ -40,6 +40,7 @@ std::vector<EncoderInfo> EnumerateVideoEncoders(VideoCodec codec);
 class VideoEncoder {
 public:
     using PacketCallback = std::function<void(EncodedPacket&&)>;
+    using BufferAllocator = std::function<PacketBytes(const uint8_t*, size_t)>;
 
     VideoEncoder() = default;
     ~VideoEncoder();
@@ -47,7 +48,8 @@ public:
     bool Initialize(const VideoEncoderConfig& cfg,
                     ID3D11Device* captureD3DDevice,
                     PacketCallback onPacket,
-                    std::wstring& errOut);
+                    std::wstring& errOut,
+                    BufferAllocator bufferAlloc = nullptr);
     void Shutdown();
 
     // Returns true if encoder consumes D3D11 NV12 textures on the capture GPU with zero CPU readback.
@@ -74,21 +76,26 @@ private:
     void AsyncEventLoop();
     void DrainSyncOutput();
     bool ExtractAndEmitSample(IMFSample* sample);
-    void MaybeExtractCodecHeader(const std::vector<uint8_t>& bytes, bool isKey);
+    void MaybeExtractCodecHeader(const uint8_t* data, size_t len, bool isKey);
 
     VideoEncoderConfig cfg_{};
     PacketCallback onPacket_;
+    BufferAllocator bufferAlloc_;
 
     ComPtr<IMFTransform> mft_;
     ComPtr<IMFMediaEventGenerator> eventGen_;
     ComPtr<IMFDXGIDeviceManager> dxgiManager_;
     UINT dxgiResetToken_ = 0;
 
+    // Reusable MFT output sample/buffer (avoids 2MB heap alloc/free every frame when !mftProvidesSamples_)
+    ComPtr<IMFSample> reusableOutSample_;
+    ComPtr<IMFMediaBuffer> reusableOutBuf_;
+
     // Cross-adapter GPU device if hardware encoder is on a different GPU than capture
     ComPtr<ID3D11Device> auxDevice_;
     ComPtr<ID3D11DeviceContext> auxContext_;
     ComPtr<ID3D11Texture2D> auxNv12Staging_;
-    ComPtr<ID3D11Texture2D> auxNv12Pool_[4];
+    ComPtr<ID3D11Texture2D> auxNv12Pool_[3];
     int auxPoolIdx_ = 0;
     bool useAuxGpu_ = false;
 
@@ -96,9 +103,11 @@ private:
     bool isAsync_ = false;
     bool activeIsHardware_ = false;
     bool mftProvidesSamples_ = false;
+    bool mftSetsCleanPoint_ = false;
     DWORD outputBufferSize_ = 0;
     std::wstring activeEncoderName_;
 
+    std::atomic<bool> hasSequenceHeader_{ false };
     mutable std::mutex metaMu_;
     ComPtr<IMFMediaType> outputType_;
     std::vector<uint8_t> sequenceHeader_;

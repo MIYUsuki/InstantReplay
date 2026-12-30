@@ -3,6 +3,7 @@
 #include "config.hpp"
 #include "dxgi_capture.hpp"
 #include "replay_engine.hpp"
+#include "toast_overlay.hpp"
 #include "video_encoder.hpp"
 
 #include <ShellScalingApi.h>
@@ -27,10 +28,13 @@ constexpr UINT_PTR TIMER_STATS_ID = 1001;
 
 constexpr int HOTKEY_ID_SAVE = 1;
 constexpr int HOTKEY_ID_TOGGLE = 2;
+constexpr int HOTKEY_ID_SHORT_SAVE = 3;
+constexpr int HOTKEY_ID_MIC_MUTE = 4;
 
 enum ControlId : int {
     IDC_BTN_TOGGLE = 101,
     IDC_BTN_SAVE_NOW,
+    IDC_BTN_SAVE_SHORT,
     IDC_BTN_OPEN_DIR,
     IDC_BTN_APPLY,
 
@@ -40,6 +44,7 @@ enum ControlId : int {
 
     IDC_CMB_MONITOR,
     IDC_EDT_DURATION,
+    IDC_EDT_SHORT_DURATION,
     IDC_CMB_FPS,
     IDC_CMB_KEYFRAME,
     IDC_EDT_AUTOSAVE,
@@ -56,22 +61,31 @@ enum ControlId : int {
     IDC_CHK_MIC_AUDIO,
     IDC_CMB_MIC_DEV,
     IDC_EDT_MIC_VOL,
+    IDC_EDT_MIC_HPF,
+    IDC_EDT_MIC_GATE,
     IDC_CMB_AUDIO_BITRATE,
     IDC_CMB_AUDIO_MODE,
 
     IDC_HK_SAVE,
+    IDC_HK_SHORT_SAVE,
     IDC_HK_TOGGLE,
+    IDC_HK_MIC_MUTE,
     IDC_EDT_OUTDIR,
     IDC_BTN_BROWSE,
     IDC_EDT_PREFIX,
+    IDC_CHK_GAME_SUBFOLDER,
     IDC_CHK_SOUND,
+    IDC_CHK_TOAST,
     IDC_CHK_TRAY,
     IDC_CHK_AUTOSTART,
 
     IDM_TRAY_SHOW = 2001,
     IDM_TRAY_SAVE,
+    IDM_TRAY_SAVE_SHORT,
     IDM_TRAY_TOGGLE,
+    IDM_TRAY_MIC_MUTE,
     IDM_TRAY_OPENDIR,
+    IDM_TRAY_START_WITH_WIN,
     IDM_TRAY_EXIT,
 };
 
@@ -84,6 +98,7 @@ struct AppState {
 
     ir::AppConfig cfg;
     ir::ReplayEngine engine;
+    ir::ToastOverlay toast;
 
     std::vector<ir::MonitorInfo> monitors;
     std::vector<ir::AudioDeviceInfo> sysDevices;
@@ -253,13 +268,21 @@ void UpdateTrayTooltip() {
 
 void RegisterAppHotkeys(HWND hwnd) {
     UnregisterHotKey(hwnd, HOTKEY_ID_SAVE);
+    UnregisterHotKey(hwnd, HOTKEY_ID_SHORT_SAVE);
     UnregisterHotKey(hwnd, HOTKEY_ID_TOGGLE);
+    UnregisterHotKey(hwnd, HOTKEY_ID_MIC_MUTE);
 
     if (g_app->cfg.saveHotkeyVk != 0) {
         RegisterHotKey(hwnd, HOTKEY_ID_SAVE, g_app->cfg.saveHotkeyMods | MOD_NOREPEAT, g_app->cfg.saveHotkeyVk);
     }
+    if (g_app->cfg.shortSaveHotkeyVk != 0) {
+        RegisterHotKey(hwnd, HOTKEY_ID_SHORT_SAVE, g_app->cfg.shortSaveHotkeyMods | MOD_NOREPEAT, g_app->cfg.shortSaveHotkeyVk);
+    }
     if (g_app->cfg.toggleHotkeyVk != 0) {
         RegisterHotKey(hwnd, HOTKEY_ID_TOGGLE, g_app->cfg.toggleHotkeyMods | MOD_NOREPEAT, g_app->cfg.toggleHotkeyVk);
+    }
+    if (g_app->cfg.micMuteHotkeyVk != 0) {
+        RegisterHotKey(hwnd, HOTKEY_ID_MIC_MUTE, g_app->cfg.micMuteHotkeyMods | MOD_NOREPEAT, g_app->cfg.micMuteHotkeyVk);
     }
     UpdateTrayTooltip();
 }
@@ -300,6 +323,7 @@ void LoadUiFromConfig(HWND hwnd) {
 
     // Time & Video fields
     SetDlgItemInt(hwnd, IDC_EDT_DURATION, c.replayDurationSec, FALSE);
+    SetDlgItemInt(hwnd, IDC_EDT_SHORT_DURATION, c.shortReplayDurationSec, FALSE);
     SetDlgItemInt(hwnd, IDC_EDT_AUTOSAVE, c.autoSaveIntervalSec, FALSE);
     SetDlgItemInt(hwnd, IDC_EDT_BITRATE, c.videoBitrateMbps, FALSE);
 
@@ -341,6 +365,8 @@ void LoadUiFromConfig(HWND hwnd) {
 
     SendMessageW(GetDlgItem(hwnd, IDC_CHK_MIC_AUDIO), BM_SETCHECK, c.enableMicAudio ? BST_CHECKED : BST_UNCHECKED, 0);
     SetDlgItemInt(hwnd, IDC_EDT_MIC_VOL, c.micAudioVolumePct, FALSE);
+    SetDlgItemInt(hwnd, IDC_EDT_MIC_HPF, c.micHpfHz, FALSE);
+    SetDlgItemInt(hwnd, IDC_EDT_MIC_GATE, c.micNoiseGateDb, TRUE);
 
     HWND cmbMic = GetDlgItem(hwnd, IDC_CMB_MIC_DEV);
     SendMessageW(cmbMic, CB_RESETCONTENT, 0, 0);
@@ -362,13 +388,19 @@ void LoadUiFromConfig(HWND hwnd) {
     // Hotkeys
     SendMessageW(GetDlgItem(hwnd, IDC_HK_SAVE), HKM_SETHOTKEY,
                  MAKEWORD(c.saveHotkeyVk, ModToHotkeyFlags(c.saveHotkeyMods)), 0);
+    SendMessageW(GetDlgItem(hwnd, IDC_HK_SHORT_SAVE), HKM_SETHOTKEY,
+                 MAKEWORD(c.shortSaveHotkeyVk, ModToHotkeyFlags(c.shortSaveHotkeyMods)), 0);
     SendMessageW(GetDlgItem(hwnd, IDC_HK_TOGGLE), HKM_SETHOTKEY,
                  MAKEWORD(c.toggleHotkeyVk, ModToHotkeyFlags(c.toggleHotkeyMods)), 0);
+    SendMessageW(GetDlgItem(hwnd, IDC_HK_MIC_MUTE), HKM_SETHOTKEY,
+                 MAKEWORD(c.micMuteHotkeyVk, ModToHotkeyFlags(c.micMuteHotkeyMods)), 0);
 
     // Output
     SetDlgItemTextW(hwnd, IDC_EDT_OUTDIR, c.outputDir.c_str());
     SetDlgItemTextW(hwnd, IDC_EDT_PREFIX, c.filenamePrefix.c_str());
+    SendMessageW(GetDlgItem(hwnd, IDC_CHK_GAME_SUBFOLDER), BM_SETCHECK, c.autoGameSubfolder ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(GetDlgItem(hwnd, IDC_CHK_SOUND), BM_SETCHECK, c.playSoundOnSave ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(GetDlgItem(hwnd, IDC_CHK_TOAST), BM_SETCHECK, c.showToast ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(GetDlgItem(hwnd, IDC_CHK_TRAY), BM_SETCHECK, c.minimizeToTray ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(GetDlgItem(hwnd, IDC_CHK_AUTOSTART), BM_SETCHECK, c.autoStartCapture ? BST_CHECKED : BST_UNCHECKED, 0);
 }
@@ -380,6 +412,7 @@ void ReadConfigFromUi(HWND hwnd) {
     c.monitorIndex = std::max(0, monSel);
 
     c.replayDurationSec = std::clamp(GetEditInt(hwnd, IDC_EDT_DURATION, 30), 5, 600);
+    c.shortReplayDurationSec = std::clamp(GetEditInt(hwnd, IDC_EDT_SHORT_DURATION, 15), 3, 600);
     c.autoSaveIntervalSec = std::clamp(GetEditInt(hwnd, IDC_EDT_AUTOSAVE, 0), 0, 3600);
     c.videoBitrateMbps = std::clamp(GetEditInt(hwnd, IDC_EDT_BITRATE, 15), 2, 100);
 
@@ -413,6 +446,8 @@ void ReadConfigFromUi(HWND hwnd) {
 
     c.enableMicAudio = (SendMessageW(GetDlgItem(hwnd, IDC_CHK_MIC_AUDIO), BM_GETCHECK, 0, 0) == BST_CHECKED);
     c.micAudioVolumePct = std::clamp(GetEditInt(hwnd, IDC_EDT_MIC_VOL, 100), 0, 200);
+    c.micHpfHz = std::clamp(GetEditInt(hwnd, IDC_EDT_MIC_HPF, 80), 0, 300);
+    c.micNoiseGateDb = std::clamp(GetEditInt(hwnd, IDC_EDT_MIC_GATE, -42), -80, 0);
     int micIdx = static_cast<int>(SendMessageW(GetDlgItem(hwnd, IDC_CMB_MIC_DEV), CB_GETCURSEL, 0, 0));
     c.micAudioDeviceId = (micIdx > 0 && micIdx - 1 < static_cast<int>(g_app->micDevices.size()))
         ? g_app->micDevices[micIdx - 1].id : L"";
@@ -427,16 +462,26 @@ void ReadConfigFromUi(HWND hwnd) {
     c.saveHotkeyVk = LOBYTE(hkSave);
     c.saveHotkeyMods = HotkeyFlagsToMod(HIBYTE(hkSave));
 
+    WORD hkShort = static_cast<WORD>(SendMessageW(GetDlgItem(hwnd, IDC_HK_SHORT_SAVE), HKM_GETHOTKEY, 0, 0));
+    c.shortSaveHotkeyVk = LOBYTE(hkShort);
+    c.shortSaveHotkeyMods = HotkeyFlagsToMod(HIBYTE(hkShort));
+
     WORD hkTog = static_cast<WORD>(SendMessageW(GetDlgItem(hwnd, IDC_HK_TOGGLE), HKM_GETHOTKEY, 0, 0));
     c.toggleHotkeyVk = LOBYTE(hkTog);
     c.toggleHotkeyMods = HotkeyFlagsToMod(HIBYTE(hkTog));
+
+    WORD hkMute = static_cast<WORD>(SendMessageW(GetDlgItem(hwnd, IDC_HK_MIC_MUTE), HKM_GETHOTKEY, 0, 0));
+    c.micMuteHotkeyVk = LOBYTE(hkMute);
+    c.micMuteHotkeyMods = HotkeyFlagsToMod(HIBYTE(hkMute));
 
     std::wstring dir = GetEditText(hwnd, IDC_EDT_OUTDIR);
     if (!dir.empty()) c.outputDir = dir;
     std::wstring pref = GetEditText(hwnd, IDC_EDT_PREFIX);
     if (!pref.empty()) c.filenamePrefix = pref;
 
+    c.autoGameSubfolder = (SendMessageW(GetDlgItem(hwnd, IDC_CHK_GAME_SUBFOLDER), BM_GETCHECK, 0, 0) == BST_CHECKED);
     c.playSoundOnSave = (SendMessageW(GetDlgItem(hwnd, IDC_CHK_SOUND), BM_GETCHECK, 0, 0) == BST_CHECKED);
+    c.showToast = (SendMessageW(GetDlgItem(hwnd, IDC_CHK_TOAST), BM_GETCHECK, 0, 0) == BST_CHECKED);
     c.minimizeToTray = (SendMessageW(GetDlgItem(hwnd, IDC_CHK_TRAY), BM_GETCHECK, 0, 0) == BST_CHECKED);
     c.autoStartCapture = (SendMessageW(GetDlgItem(hwnd, IDC_CHK_AUTOSTART), BM_GETCHECK, 0, 0) == BST_CHECKED);
 }
@@ -444,11 +489,17 @@ void ReadConfigFromUi(HWND hwnd) {
 void UpdateStatusUi(HWND hwnd) {
     auto st = g_app->engine.GetStats();
     std::wstring saveHk = ir::FormatHotkey(g_app->cfg.saveHotkeyMods, g_app->cfg.saveHotkeyVk);
+    std::wstring shortHk = ir::FormatHotkey(g_app->cfg.shortSaveHotkeyMods, g_app->cfg.shortSaveHotkeyVk);
 
     SetDlgItemTextW(hwnd, IDC_BTN_TOGGLE, st.running ? L"停止重放缓冲" : L"启动重放缓冲");
-    std::wstring saveBtnTxt = L"立即保存重放 (" + saveHk + L")";
+    std::wstring saveBtnTxt = L"保存完整 (" + saveHk + L")";
     SetDlgItemTextW(hwnd, IDC_BTN_SAVE_NOW, saveBtnTxt.c_str());
     EnableWindow(GetDlgItem(hwnd, IDC_BTN_SAVE_NOW), st.running && !st.saving);
+
+    wchar_t shortBtnBuf[128];
+    swprintf_s(shortBtnBuf, L"快存%ds (%ls)", g_app->cfg.shortReplayDurationSec, shortHk.c_str());
+    SetDlgItemTextW(hwnd, IDC_BTN_SAVE_SHORT, shortBtnBuf);
+    EnableWindow(GetDlgItem(hwnd, IDC_BTN_SAVE_SHORT), st.running && !st.saving);
 
     if (st.running) {
         wchar_t line1[512];
@@ -458,20 +509,22 @@ void UpdateStatusUi(HWND hwnd) {
                    st.outputWidth, st.outputHeight, st.activeEncoderName.c_str(), capTag, pathTag);
         SetDlgItemTextW(hwnd, IDC_LBL_STATUS, line1);
 
+        const wchar_t* micTag = !st.micAudioActive ? L"✗" : (st.micMuted ? L"静音" : L"✓");
         wchar_t line2[512];
         swprintf_s(line2,
                    L"捕获: %.1f FPS | 编码: %.1f FPS | 缓冲: %.1f / %ds (%.1f MB) | 内存: %.1f MB | 音轨: 系统%ls 麦克风%ls",
-                   st.captureFps, st.encodedFps, st.bufferDurationSec, g_app->cfg.replayDurationSec,
+                   st.captureFps, st.encodedFps, st.bufferDurationSec,
+                   std::max(g_app->cfg.replayDurationSec, g_app->cfg.shortReplayDurationSec),
                    st.bufferMemoryMB, st.processMemoryMB,
                    st.sysAudioActive ? L"✓" : L"✗",
-                   st.micAudioActive ? L"✓" : L"✗");
+                   micTag);
         SetDlgItemTextW(hwnd, IDC_LBL_METRICS, line2);
     } else {
         SetDlgItemTextW(hwnd, IDC_LBL_STATUS, L"状态: ○ 已停止 (零 GPU 占用)");
         wchar_t line2[256];
-        swprintf_s(line2, L"当前内存: %.1f MB | 保存快捷键: %ls | 启停快捷键: %ls",
+        swprintf_s(line2, L"当前内存: %.1f MB | 完整保存: %ls | 快存%ds: %ls",
                    st.processMemoryMB, saveHk.c_str(),
-                   ir::FormatHotkey(g_app->cfg.toggleHotkeyMods, g_app->cfg.toggleHotkeyVk).c_str());
+                   g_app->cfg.shortReplayDurationSec, shortHk.c_str());
         SetDlgItemTextW(hwnd, IDC_LBL_METRICS, line2);
     }
 
@@ -503,16 +556,32 @@ void ToggleEngine(HWND hwnd) {
     }
 }
 
-void TriggerSave(HWND hwnd) {
+void TriggerSave(HWND hwnd, int durationOverride = 0) {
     if (!g_app->engine.IsRunning()) {
         g_app->lastSaveText = L"请先启动重放缓冲后再保存。";
+        if (g_app->cfg.showToast) {
+            g_app->toast.Show(L"Replay not running", ir::ToastTone::Error, 2200);
+        }
         UpdateStatusUi(hwnd);
         return;
     }
-    if (g_app->engine.TriggerSaveAsync()) {
-        g_app->lastSaveText = L"正在极速封装 MP4 重放文件...";
+    if (g_app->engine.TriggerSaveAsync(L"", durationOverride)) {
+        g_app->lastSaveText = (durationOverride > 0)
+            ? (L"正在极速封装 " + std::to_wstring(durationOverride) + L"s 短片重放...")
+            : L"正在极速封装 MP4 重放文件...";
         UpdateStatusUi(hwnd);
     }
+}
+
+void ToggleMicMute(HWND hwnd) {
+    if (!g_app->engine.IsRunning()) return;
+    const bool muted = g_app->engine.ToggleMicMute();
+    g_app->lastSaveText = muted ? L"麦克风已静音 (音画仍保持同步)。" : L"麦克风已恢复收音。";
+    if (g_app->cfg.showToast) {
+        g_app->toast.Show(muted ? L"Mic Muted" : L"Mic Live",
+                          muted ? ir::ToastTone::Info : ir::ToastTone::Success, 1800);
+    }
+    UpdateStatusUi(hwnd);
 }
 
 void BrowseOutputFolder(HWND hwnd) {
@@ -552,10 +621,11 @@ void BuildControls(HWND hwnd) {
     SendMessageW(lblStatus, WM_SETFONT, reinterpret_cast<WPARAM>(g_app->fontBold), TRUE);
     MakeCtrl(hwnd, L"STATIC", L"就绪", SS_LEFT | SS_NOPREFIX, 0, 28, y + 46, 604, 20, IDC_LBL_METRICS);
 
-    MakeCtrl(hwnd, L"BUTTON", L"启动重放缓冲", BS_PUSHBUTTON, 0, 28, y + 72, 140, 30, IDC_BTN_TOGGLE);
-    MakeCtrl(hwnd, L"BUTTON", L"立即保存重放", BS_PUSHBUTTON, 0, 178, y + 72, 210, 30, IDC_BTN_SAVE_NOW);
-    MakeCtrl(hwnd, L"BUTTON", L"打开保存目录", BS_PUSHBUTTON, 0, 398, y + 72, 115, 30, IDC_BTN_OPEN_DIR);
-    MakeCtrl(hwnd, L"BUTTON", L"应用并保存设置", BS_PUSHBUTTON, 0, 520, y + 72, 112, 30, IDC_BTN_APPLY);
+    MakeCtrl(hwnd, L"BUTTON", L"启动重放缓冲", BS_PUSHBUTTON, 0, 28, y + 72, 126, 30, IDC_BTN_TOGGLE);
+    MakeCtrl(hwnd, L"BUTTON", L"保存完整", BS_PUSHBUTTON, 0, 162, y + 72, 156, 30, IDC_BTN_SAVE_NOW);
+    MakeCtrl(hwnd, L"BUTTON", L"快存15s", BS_PUSHBUTTON, 0, 326, y + 72, 146, 30, IDC_BTN_SAVE_SHORT);
+    MakeCtrl(hwnd, L"BUTTON", L"打开目录", BS_PUSHBUTTON, 0, 480, y + 72, 72, 30, IDC_BTN_OPEN_DIR);
+    MakeCtrl(hwnd, L"BUTTON", L"保存设置", BS_PUSHBUTTON, 0, 560, y + 72, 72, 30, IDC_BTN_APPLY);
 
     y += 124;
 
@@ -567,15 +637,18 @@ void BuildControls(HWND hwnd) {
     MakeCtrl(hwnd, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 118, r, 512, 200, IDC_CMB_MONITOR);
 
     r += 34;
-    MakeCtrl(hwnd, L"STATIC", L"重放时长(秒):", SS_LEFT, 0, 28, r + 3, 92, 20);
-    MakeCtrl(hwnd, L"EDIT", L"30", ES_NUMBER | WS_BORDER | WS_TABSTOP, 0, 122, r, 68, 24, IDC_EDT_DURATION);
+    MakeCtrl(hwnd, L"STATIC", L"完整时长(秒):", SS_LEFT, 0, 28, r + 3, 88, 20);
+    MakeCtrl(hwnd, L"EDIT", L"30", ES_NUMBER | WS_BORDER | WS_TABSTOP, 0, 118, r, 50, 24, IDC_EDT_DURATION);
 
-    MakeCtrl(hwnd, L"STATIC", L"帧率 (FPS):", SS_LEFT, 0, 206, r + 3, 74, 20);
-    HWND cmbFps = MakeCtrl(hwnd, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 282, r, 72, 160, IDC_CMB_FPS);
+    MakeCtrl(hwnd, L"STATIC", L"快存时长(秒):", SS_LEFT, 0, 180, r + 3, 88, 20);
+    MakeCtrl(hwnd, L"EDIT", L"15", ES_NUMBER | WS_BORDER | WS_TABSTOP, 0, 270, r, 50, 24, IDC_EDT_SHORT_DURATION);
+
+    MakeCtrl(hwnd, L"STATIC", L"帧率:", SS_LEFT, 0, 334, r + 3, 38, 20);
+    HWND cmbFps = MakeCtrl(hwnd, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 374, r, 64, 160, IDC_CMB_FPS);
     for (const wchar_t* s : { L"30", L"60", L"90", L"120" }) SendMessageW(cmbFps, CB_ADDSTRING, 0, (LPARAM)s);
 
-    MakeCtrl(hwnd, L"STATIC", L"关键帧间隔(秒):", SS_LEFT, 0, 370, r + 3, 102, 20);
-    HWND cmbKf = MakeCtrl(hwnd, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 474, r, 58, 160, IDC_CMB_KEYFRAME);
+    MakeCtrl(hwnd, L"STATIC", L"关键帧(秒):", SS_LEFT, 0, 452, r + 3, 80, 20);
+    HWND cmbKf = MakeCtrl(hwnd, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 538, r, 92, 160, IDC_CMB_KEYFRAME);
     for (const wchar_t* s : { L"1", L"2", L"3", L"5" }) SendMessageW(cmbKf, CB_ADDSTRING, 0, (LPARAM)s);
 
     r += 34;
@@ -610,8 +683,8 @@ void BuildControls(HWND hwnd) {
 
     y += 216;
 
-    // 3. Dual Audio Tracks Group
-    MakeCtrl(hwnd, L"BUTTON", L"音频设置 (支持混音同播 + 独立双音轨分轨)", BS_GROUPBOX, 0, 14, y, 632, 134);
+    // 3. Dual Audio Tracks + Mic DSP Group
+    MakeCtrl(hwnd, L"BUTTON", L"音频设置 (混音同播 + 独立分轨 + 麦克风轻量 DSP 降噪)", BS_GROUPBOX, 0, 14, y, 632, 168);
     r = y + 24;
 
     MakeCtrl(hwnd, L"BUTTON", L"系统声音:", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 28, r + 2, 128, 22, IDC_CHK_SYS_AUDIO);
@@ -625,7 +698,14 @@ void BuildControls(HWND hwnd) {
     MakeCtrl(hwnd, L"STATIC", L"音量%:", SS_LEFT, 0, 514, r + 3, 48, 20);
     MakeCtrl(hwnd, L"EDIT", L"100", ES_NUMBER | WS_BORDER | WS_TABSTOP, 0, 566, r, 64, 24, IDC_EDT_MIC_VOL);
 
-    r += 36;
+    r += 34;
+    MakeCtrl(hwnd, L"STATIC", L"高通滤波(Hz,0关):", SS_LEFT, 0, 28, r + 3, 120, 20);
+    MakeCtrl(hwnd, L"EDIT", L"80", ES_NUMBER | WS_BORDER | WS_TABSTOP, 0, 152, r, 58, 24, IDC_EDT_MIC_HPF);
+    MakeCtrl(hwnd, L"STATIC", L"降噪门限(dB,0关):", SS_LEFT, 0, 226, r + 3, 124, 20);
+    MakeCtrl(hwnd, L"EDIT", L"-42", WS_BORDER | WS_TABSTOP, 0, 354, r, 62, 24, IDC_EDT_MIC_GATE);
+    MakeCtrl(hwnd, L"STATIC", L"(滤除风扇底噪/键盘声，实时生效)", SS_LEFT, 0, 426, r + 3, 206, 20);
+
+    r += 34;
     MakeCtrl(hwnd, L"STATIC", L"AAC 码率:", SS_LEFT, 0, 28, r + 3, 72, 20);
     HWND cmbAudBr = MakeCtrl(hwnd, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 102, r, 96, 160, IDC_CMB_AUDIO_BITRATE);
     for (const wchar_t* s : { L"128 kbps", L"160 kbps", L"192 kbps" }) SendMessageW(cmbAudBr, CB_ADDSTRING, 0, (LPARAM)s);
@@ -636,17 +716,24 @@ void BuildControls(HWND hwnd) {
     SendMessageW(cmbAudMode, CB_ADDSTRING, 0, (LPARAM)L"仅混合单音轨 (1轨: 系统+麦克风合并播放)");
     SendMessageW(cmbAudMode, CB_ADDSTRING, 0, (LPARAM)L"仅独立双音轨 (2轨: 音轨1系统 / 音轨2麦克风)");
 
-    y += 144;
+    y += 178;
 
     // 4. Hotkeys & Save Path Group
-    MakeCtrl(hwnd, L"BUTTON", L"全局快捷键与输出文件设置", BS_GROUPBOX, 0, 14, y, 632, 148);
+    MakeCtrl(hwnd, L"BUTTON", L"全局快捷键与输出文件设置", BS_GROUPBOX, 0, 14, y, 632, 182);
     r = y + 24;
 
-    MakeCtrl(hwnd, L"STATIC", L"保存重放快捷键:", SS_LEFT, 0, 28, r + 3, 108, 20);
-    MakeCtrl(hwnd, HOTKEY_CLASSW, L"", WS_BORDER | WS_TABSTOP, 0, 140, r, 165, 24, IDC_HK_SAVE);
+    MakeCtrl(hwnd, L"STATIC", L"保存完整热键:", SS_LEFT, 0, 28, r + 3, 98, 20);
+    MakeCtrl(hwnd, HOTKEY_CLASSW, L"", WS_BORDER | WS_TABSTOP, 0, 130, r, 178, 24, IDC_HK_SAVE);
 
-    MakeCtrl(hwnd, L"STATIC", L"启停缓冲快捷键:", SS_LEFT, 0, 326, r + 3, 108, 20);
-    MakeCtrl(hwnd, HOTKEY_CLASSW, L"", WS_BORDER | WS_TABSTOP, 0, 438, r, 192, 24, IDC_HK_TOGGLE);
+    MakeCtrl(hwnd, L"STATIC", L"快存短片热键:", SS_LEFT, 0, 326, r + 3, 98, 20);
+    MakeCtrl(hwnd, HOTKEY_CLASSW, L"", WS_BORDER | WS_TABSTOP, 0, 428, r, 202, 24, IDC_HK_SHORT_SAVE);
+
+    r += 34;
+    MakeCtrl(hwnd, L"STATIC", L"启停缓冲热键:", SS_LEFT, 0, 28, r + 3, 98, 20);
+    MakeCtrl(hwnd, HOTKEY_CLASSW, L"", WS_BORDER | WS_TABSTOP, 0, 130, r, 178, 24, IDC_HK_TOGGLE);
+
+    MakeCtrl(hwnd, L"STATIC", L"麦克风静音热键:", SS_LEFT, 0, 326, r + 3, 106, 20);
+    MakeCtrl(hwnd, HOTKEY_CLASSW, L"", WS_BORDER | WS_TABSTOP, 0, 434, r, 196, 24, IDC_HK_MIC_MUTE);
 
     r += 34;
     MakeCtrl(hwnd, L"STATIC", L"保存目录:", SS_LEFT, 0, 28, r + 3, 68, 20);
@@ -656,14 +743,16 @@ void BuildControls(HWND hwnd) {
     r += 34;
     MakeCtrl(hwnd, L"STATIC", L"文件前缀:", SS_LEFT, 0, 28, r + 3, 68, 20);
     MakeCtrl(hwnd, L"EDIT", L"Replay", ES_AUTOHSCROLL | WS_BORDER | WS_TABSTOP, 0, 100, r, 120, 24, IDC_EDT_PREFIX);
-    MakeCtrl(hwnd, L"STATIC", L"(输出: 前缀_YYYY-MM-DD_HH-MM-SS.mp4)", SS_LEFT, 0, 228, r + 3, 390, 20);
+    MakeCtrl(hwnd, L"BUTTON", L"自动按前台游戏建子文件夹", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 232, r + 1, 206, 22, IDC_CHK_GAME_SUBFOLDER);
+    MakeCtrl(hwnd, L"STATIC", L"(如 \\Rainbow Six Siege\\)", SS_LEFT, 0, 440, r + 3, 192, 20);
 
     r += 30;
-    MakeCtrl(hwnd, L"BUTTON", L"保存时播放提示音", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 28, r, 150, 22, IDC_CHK_SOUND);
-    MakeCtrl(hwnd, L"BUTTON", L"关闭时最小化到托盘", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 190, r, 166, 22, IDC_CHK_TRAY);
-    MakeCtrl(hwnd, L"BUTTON", L"打开软件自动启动缓冲", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 370, r, 180, 22, IDC_CHK_AUTOSTART);
+    MakeCtrl(hwnd, L"BUTTON", L"保存提示音", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 28, r, 102, 22, IDC_CHK_SOUND);
+    MakeCtrl(hwnd, L"BUTTON", L"无干扰悬浮提示", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 138, r, 132, 22, IDC_CHK_TOAST);
+    MakeCtrl(hwnd, L"BUTTON", L"关闭最小化到托盘", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 280, r, 146, 22, IDC_CHK_TRAY);
+    MakeCtrl(hwnd, L"BUTTON", L"打开自动启动缓冲", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 438, r, 180, 22, IDC_CHK_AUTOSTART);
 
-    y += 156;
+    y += 190;
 
     // Footer status line
     MakeCtrl(hwnd, L"STATIC", g_app->lastSaveText.c_str(), SS_LEFT | SS_ENDELLIPSIS | SS_NOPREFIX,
@@ -673,12 +762,25 @@ void BuildControls(HWND hwnd) {
 void ShowTrayMenu(HWND hwnd) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
-    std::wstring saveText = L"立即保存重放 (" + ir::FormatHotkey(g_app->cfg.saveHotkeyMods, g_app->cfg.saveHotkeyVk) + L")";
+    const bool running = g_app->engine.IsRunning();
+    const bool micMuted = g_app->engine.IsMicMuted();
+    const bool startWithWin = ir::IsStartWithWindowsEnabled();
+
+    std::wstring saveText = L"保存完整重放 (" + ir::FormatHotkey(g_app->cfg.saveHotkeyMods, g_app->cfg.saveHotkeyVk) + L")";
+    wchar_t shortTextBuf[128];
+    swprintf_s(shortTextBuf, L"快速保存 %ds (%ls)",
+               g_app->cfg.shortReplayDurationSec,
+               ir::FormatHotkey(g_app->cfg.shortSaveHotkeyMods, g_app->cfg.shortSaveHotkeyVk).c_str());
+
     AppendMenuW(menu, MF_STRING, IDM_TRAY_SHOW, L"打开主界面");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING | (g_app->engine.IsRunning() ? 0 : MF_GRAYED), IDM_TRAY_SAVE, saveText.c_str());
-    AppendMenuW(menu, MF_STRING, IDM_TRAY_TOGGLE, g_app->engine.IsRunning() ? L"停止重放缓冲" : L"启动重放缓冲");
+    AppendMenuW(menu, MF_STRING | (running ? 0 : MF_GRAYED), IDM_TRAY_SAVE, saveText.c_str());
+    AppendMenuW(menu, MF_STRING | (running ? 0 : MF_GRAYED), IDM_TRAY_SAVE_SHORT, shortTextBuf);
+    AppendMenuW(menu, MF_STRING, IDM_TRAY_TOGGLE, running ? L"停止重放缓冲" : L"启动重放缓冲");
+    AppendMenuW(menu, MF_STRING | (running ? 0 : MF_GRAYED) | (micMuted ? MF_CHECKED : 0), IDM_TRAY_MIC_MUTE, L"麦克风静音");
     AppendMenuW(menu, MF_STRING, IDM_TRAY_OPENDIR, L"打开保存目录");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING | (startWithWin ? MF_CHECKED : 0), IDM_TRAY_START_WITH_WIN, L"开机自启动 (Start with Windows)");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_TRAY_EXIT, L"退出 InstantReplay");
 
@@ -697,6 +799,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             BuildControls(hwnd);
             LoadUiFromConfig(hwnd);
             RegisterAppHotkeys(hwnd);
+            g_app->toast.Create(GetModuleHandleW(nullptr));
 
             // Add System Tray Icon
             g_app->nid.cbSize = sizeof(NOTIFYICONDATAW);
@@ -722,6 +825,16 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
 
+        case WM_SHOWWINDOW: {
+            if (wp) {
+                SetTimer(hwnd, TIMER_STATS_ID, 500, nullptr);
+            } else {
+                // Zero UI timer wakeups while minimized/hidden to system tray!
+                KillTimer(hwnd, TIMER_STATS_ID);
+            }
+            return 0;
+        }
+
         case WM_TIMER: {
             if (wp == TIMER_STATS_ID) {
                 if (IsWindowVisible(hwnd)) {
@@ -733,9 +846,13 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_HOTKEY: {
             if (wp == HOTKEY_ID_SAVE) {
-                TriggerSave(hwnd);
+                TriggerSave(hwnd, 0);
+            } else if (wp == HOTKEY_ID_SHORT_SAVE) {
+                TriggerSave(hwnd, g_app->cfg.shortReplayDurationSec);
             } else if (wp == HOTKEY_ID_TOGGLE) {
                 ToggleEngine(hwnd);
+            } else if (wp == HOTKEY_ID_MIC_MUTE) {
+                ToggleMicMute(hwnd);
             }
             return 0;
         }
@@ -753,13 +870,28 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     if (g_app->cfg.playSoundOnSave) {
                         PlaySaveChime(true);
                     }
-                    ShowTrayBalloon(L"重放保存成功", buf, NIIF_INFO);
+                    if (g_app->cfg.showToast) {
+                        const int shownSec = (res->videoDurationSec >= 0.5)
+                            ? std::max(1, static_cast<int>(std::lround(res->videoDurationSec)))
+                            : std::max(1, res->requestedDurationSec);
+                        std::wstring toastMsg = L"Saved " + std::to_wstring(shownSec) + L"s";
+                        if (!res->gameName.empty()) {
+                            toastMsg += L" \u00B7 " + res->gameName;
+                        }
+                        g_app->toast.Show(toastMsg, ir::ToastTone::Success, 2500);
+                    } else {
+                        ShowTrayBalloon(L"重放保存成功", buf, NIIF_INFO);
+                    }
                 } else {
                     g_app->lastSaveText = L"保存失败: " + res->errorMessage;
                     if (g_app->cfg.playSoundOnSave) {
                         PlaySaveChime(false);
                     }
-                    ShowTrayBalloon(L"重放保存失败", res->errorMessage, NIIF_ERROR);
+                    if (g_app->cfg.showToast) {
+                        g_app->toast.Show(L"Save failed \u00B7 " + res->errorMessage, ir::ToastTone::Error, 2500);
+                    } else {
+                        ShowTrayBalloon(L"重放保存失败", res->errorMessage, NIIF_ERROR);
+                    }
                 }
                 delete res;
                 UpdateStatusUi(hwnd);
@@ -793,6 +925,12 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g_app->engine.UpdateAudioVolumes(sv, mv);
                 return 0;
             }
+            if ((id == IDC_EDT_MIC_HPF || id == IDC_EDT_MIC_GATE) && code == EN_CHANGE && g_app->engine.IsRunning()) {
+                int hpf = std::clamp(GetEditInt(hwnd, IDC_EDT_MIC_HPF, 80), 0, 300);
+                int gate = std::clamp(GetEditInt(hwnd, IDC_EDT_MIC_GATE, -42), -80, 0);
+                g_app->engine.UpdateMicDsp(hpf, gate);
+                return 0;
+            }
 
             switch (id) {
                 case IDC_BTN_TOGGLE:
@@ -801,8 +939,29 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     break;
                 case IDC_BTN_SAVE_NOW:
                 case IDM_TRAY_SAVE:
-                    TriggerSave(hwnd);
+                    TriggerSave(hwnd, 0);
                     break;
+                case IDC_BTN_SAVE_SHORT:
+                case IDM_TRAY_SAVE_SHORT:
+                    TriggerSave(hwnd, g_app->cfg.shortReplayDurationSec);
+                    break;
+                case IDM_TRAY_MIC_MUTE:
+                    ToggleMicMute(hwnd);
+                    break;
+                case IDM_TRAY_START_WITH_WIN: {
+                    const bool target = !ir::IsStartWithWindowsEnabled();
+                    if (ir::SetStartWithWindowsEnabled(target)) {
+                        g_app->lastSaveText = target ? L"已开启 Windows 开机自启动。" : L"已关闭 Windows 开机自启动。";
+                        if (g_app->cfg.showToast) {
+                            g_app->toast.Show(target ? L"Start with Windows: ON" : L"Start with Windows: OFF",
+                                              ir::ToastTone::Info, 1800);
+                        }
+                    } else {
+                        g_app->lastSaveText = L"修改开机自启动注册表项失败。";
+                    }
+                    UpdateStatusUi(hwnd);
+                    break;
+                }
                 case IDC_BTN_OPEN_DIR:
                 case IDM_TRAY_OPENDIR: {
                     ReadConfigFromUi(hwnd);
@@ -866,7 +1025,10 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_DESTROY: {
             KillTimer(hwnd, TIMER_STATS_ID);
             UnregisterHotKey(hwnd, HOTKEY_ID_SAVE);
+            UnregisterHotKey(hwnd, HOTKEY_ID_SHORT_SAVE);
             UnregisterHotKey(hwnd, HOTKEY_ID_TOGGLE);
+            UnregisterHotKey(hwnd, HOTKEY_ID_MIC_MUTE);
+            g_app->toast.Destroy();
             g_app->engine.Stop();
             if (g_app->trayAdded) {
                 Shell_NotifyIconW(NIM_DELETE, &g_app->nid);
@@ -883,7 +1045,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 } // namespace
 
-int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
+int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int nCmdShow) {
     ir::EnablePerMonitorV2Dpi();
 
     // Single instance guard
@@ -923,7 +1085,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     RegisterClassExW(&wc);
 
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT rc{ 0, 0, S(660), S(680) };
+    RECT rc{ 0, 0, S(660), S(752) };
     AdjustWindowRectEx(&rc, style, FALSE, 0);
 
     HWND hwnd = CreateWindowExW(
@@ -933,8 +1095,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
         nullptr, nullptr, hInst, nullptr);
 
     if (hwnd) {
-        ShowWindow(hwnd, nCmdShow);
-        UpdateWindow(hwnd);
+        const bool startMinimized = (lpCmdLine && wcsstr(lpCmdLine, L"--minimized") != nullptr);
+        if (startMinimized && app.cfg.minimizeToTray) {
+            ShowWindow(hwnd, SW_HIDE);
+        } else {
+            ShowWindow(hwnd, nCmdShow);
+            UpdateWindow(hwnd);
+        }
 
         MSG msg{};
         while (GetMessageW(&msg, nullptr, 0, 0) > 0) {

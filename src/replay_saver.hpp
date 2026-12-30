@@ -10,6 +10,8 @@ namespace ir {
 
 struct ReplaySaveRequest {
     std::wstring outputPath;
+    std::wstring gameName;
+    int requestedDurationSec = 0;
     ComPtr<IMFMediaType> videoMediaType;
     std::vector<EncodedPacket> videoPackets;
     int64_t basePts100ns = 0;
@@ -29,6 +31,8 @@ struct ReplaySaveRequest {
 struct ReplaySaveResult {
     bool success = false;
     std::wstring outputPath;
+    std::wstring gameName;
+    int requestedDurationSec = 0;
     std::wstring errorMessage;
     uint64_t fileSizeBytes = 0;
     double videoDurationSec = 0.0;

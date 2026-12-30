@@ -16,6 +16,10 @@ InstantReplay.ini
 *.mp4
 Replays/
 
+# Local promo video stems & draft blog artifacts
+video/
+docs/
+
 # OS / Editor
 .DS_Store
 Thumbs.db

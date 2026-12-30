@@ -41,10 +41,12 @@ target_link_libraries(replay_core PUBLIC
     shcore
     psapi
     runtimeobject
+    advapi32
 )
 
 add_executable(InstantReplay WIN32
     src/main.cpp
+    src/toast_overlay.cpp
     src/app.manifest
 )
 target_link_libraries(InstantReplay PRIVATE
@@ -67,7 +69,12 @@ target_link_libraries(test_replay PRIVATE
 )
 
 if(MSVC)
-    target_compile_options(replay_core PRIVATE /W3 /EHsc /utf-8 /O2)
-    target_compile_options(InstantReplay PRIVATE /W3 /EHsc /utf-8 /O2)
-    target_compile_options(test_replay PRIVATE /W3 /EHsc /utf-8 /O2)
+    foreach(_tgt replay_core InstantReplay test_replay)
+        target_compile_options(${_tgt} PRIVATE
+            /W3 /EHsc /utf-8
+            $<$<CONFIG:Release>:/O2 /Oi /Ot /Gy /GL>
+        )
+    endforeach()
+    target_link_options(InstantReplay PRIVATE $<$<CONFIG:Release>:/LTCG /OPT:REF /OPT:ICF>)
+    target_link_options(test_replay PRIVATE $<$<CONFIG:Release>:/LTCG /OPT:REF /OPT:ICF>)
 endif()

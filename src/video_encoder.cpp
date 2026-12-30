@@ -139,24 +139,30 @@ void VideoEncoder::Shutdown() {
         pendingInputs_.clear();
     }
     eventGen_.Reset();
+    reusableOutSample_.Reset();
+    reusableOutBuf_.Reset();
     mft_.Reset();
     dxgiManager_.Reset();
-    for (int i = 0; i < 4; ++i) auxNv12Pool_[i].Reset();
+    for (int i = 0; i < 3; ++i) auxNv12Pool_[i].Reset();
     auxNv12Staging_.Reset();
     auxContext_.Reset();
     auxDevice_.Reset();
     useZeroCopyGpu_ = false;
     useAuxGpu_ = false;
     isAsync_ = false;
+    mftSetsCleanPoint_ = false;
+    hasSequenceHeader_.store(false, std::memory_order_relaxed);
 }
 
 bool VideoEncoder::Initialize(const VideoEncoderConfig& cfg,
                               ID3D11Device* captureD3DDevice,
                               PacketCallback onPacket,
-                              std::wstring& errOut) {
+                              std::wstring& errOut,
+                              BufferAllocator bufferAlloc) {
     Shutdown();
     cfg_ = cfg;
     onPacket_ = std::move(onPacket);
+    bufferAlloc_ = std::move(bufferAlloc);
 
     MFT_REGISTER_TYPE_INFO outInfo = { MFMediaType_Video, CodecToSubtype(cfg.codec) };
     UINT32 flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER;
@@ -350,6 +356,8 @@ bool VideoEncoder::TryActivateAndConfigure(IMFActivate* activate,
         setUint32(CODECAPI_AVEncCommonMeanBitRate, static_cast<UINT32>(cfg_.bitrateMbps) * 1'000'000U);
         setUint32(CODECAPI_AVEncMPVGOPSize, static_cast<UINT32>(std::max(1, cfg_.fps * cfg_.keyframeIntervalSec)));
         setUint32(CODECAPI_AVEncMPVDefaultBPictureCount, 0);
+        // Favor fast low-overhead real-time encoding (0=fastest .. 100=slowest/best quality)
+        setUint32(CODECAPI_AVEncCommonQualityVsSpeed, 30);
         setBool(CODECAPI_AVLowLatencyMode, true);
     }
 
@@ -416,6 +424,7 @@ bool VideoEncoder::TryActivateAndConfigure(IMFActivate* activate,
         setUint32(CODECAPI_AVEncCommonMeanBitRate, static_cast<UINT32>(cfg_.bitrateMbps) * 1'000'000U);
         setUint32(CODECAPI_AVEncMPVGOPSize, static_cast<UINT32>(std::max(1, cfg_.fps * cfg_.keyframeIntervalSec)));
         setUint32(CODECAPI_AVEncMPVDefaultBPictureCount, 0);
+        setUint32(CODECAPI_AVEncCommonQualityVsSpeed, 30);
     }
 
     MFT_OUTPUT_STREAM_INFO outStreamInfo{};
@@ -446,11 +455,21 @@ bool VideoEncoder::TryActivateAndConfigure(IMFActivate* activate,
         td.SampleDesc.Count = 1;
         td.Usage = D3D11_USAGE_DEFAULT;
         td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < 3; ++i) {
             if (FAILED(auxDevice_->CreateTexture2D(&td, nullptr, &auxNv12Pool_[i]))) {
                 auxGpu = false;
                 break;
             }
+        }
+    }
+
+    if (!mftProvidesSamples_) {
+        if (SUCCEEDED(MFCreateSample(&reusableOutSample_)) &&
+            SUCCEEDED(MFCreateMemoryBuffer(outputBufferSize_, &reusableOutBuf_))) {
+            reusableOutSample_->AddBuffer(reusableOutBuf_.Get());
+        } else {
+            reusableOutSample_.Reset();
+            reusableOutBuf_.Reset();
         }
     }
 
@@ -511,7 +530,7 @@ bool VideoEncoder::SubmitGpuFrame(ID3D11Texture2D* nv12Tex, int64_t pts100ns, in
 
     if (isAsync_) {
         std::lock_guard<std::mutex> lk(inputMu_);
-        if (pendingInputs_.size() >= 3) {
+        if (pendingInputs_.size() >= 2) {
             pendingInputs_.pop_front(); // Drop oldest frame rather than growing latency/RAM
         }
         pendingInputs_.push_back(sample);
@@ -531,7 +550,7 @@ bool VideoEncoder::SubmitCpuFrame(const uint8_t* nv12Data, size_t sizeBytes, int
     ComPtr<IMFMediaBuffer> buf;
     if (useAuxGpu_ && auxDevice_ && auxContext_) {
         int idx = auxPoolIdx_;
-        auxPoolIdx_ = (auxPoolIdx_ + 1) % 4;
+        auxPoolIdx_ = (auxPoolIdx_ + 1) % 3;
         auxContext_->UpdateSubresource(auxNv12Pool_[idx].Get(), 0, nullptr, nv12Data,
                                        static_cast<UINT>(cfg_.width), 0);
         if (FAILED(MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), auxNv12Pool_[idx].Get(), 0, FALSE, &buf))) {
@@ -559,7 +578,7 @@ bool VideoEncoder::SubmitCpuFrame(const uint8_t* nv12Data, size_t sizeBytes, int
 
     if (isAsync_) {
         std::lock_guard<std::mutex> lk(inputMu_);
-        if (pendingInputs_.size() >= 3) {
+        if (pendingInputs_.size() >= 2) {
             pendingInputs_.pop_front();
         }
         pendingInputs_.push_back(sample);
@@ -676,11 +695,17 @@ void VideoEncoder::AsyncEventLoop() {
             MFT_OUTPUT_DATA_BUFFER outBuf{};
             ComPtr<IMFSample> allocSample;
             if (!mftProvidesSamples_) {
-                ComPtr<IMFMediaBuffer> memBuf;
-                if (SUCCEEDED(MFCreateSample(&allocSample)) &&
-                    SUCCEEDED(MFCreateMemoryBuffer(outputBufferSize_, &memBuf))) {
-                    allocSample->AddBuffer(memBuf.Get());
-                    outBuf.pSample = allocSample.Get();
+                if (reusableOutSample_ && reusableOutBuf_) {
+                    reusableOutBuf_->SetCurrentLength(0);
+                    reusableOutSample_->DeleteAllItems();
+                    outBuf.pSample = reusableOutSample_.Get();
+                } else {
+                    ComPtr<IMFMediaBuffer> memBuf;
+                    if (SUCCEEDED(MFCreateSample(&allocSample)) &&
+                        SUCCEEDED(MFCreateMemoryBuffer(outputBufferSize_, &memBuf))) {
+                        allocSample->AddBuffer(memBuf.Get());
+                        outBuf.pSample = allocSample.Get();
+                    }
                 }
             }
             DWORD status = 0;
@@ -713,13 +738,19 @@ void VideoEncoder::DrainSyncOutput() {
         MFT_OUTPUT_DATA_BUFFER outBuf{};
         ComPtr<IMFSample> allocSample;
         if (!mftProvidesSamples_) {
-            ComPtr<IMFMediaBuffer> memBuf;
-            if (FAILED(MFCreateSample(&allocSample)) ||
-                FAILED(MFCreateMemoryBuffer(outputBufferSize_, &memBuf))) {
-                break;
+            if (reusableOutSample_ && reusableOutBuf_) {
+                reusableOutBuf_->SetCurrentLength(0);
+                reusableOutSample_->DeleteAllItems();
+                outBuf.pSample = reusableOutSample_.Get();
+            } else {
+                ComPtr<IMFMediaBuffer> memBuf;
+                if (FAILED(MFCreateSample(&allocSample)) ||
+                    FAILED(MFCreateMemoryBuffer(outputBufferSize_, &memBuf))) {
+                    break;
+                }
+                allocSample->AddBuffer(memBuf.Get());
+                outBuf.pSample = allocSample.Get();
             }
-            allocSample->AddBuffer(memBuf.Get());
-            outBuf.pSample = allocSample.Get();
         }
         DWORD status = 0;
         HRESULT hr = mft_->ProcessOutput(0, 1, &outBuf, &status);
@@ -749,14 +780,18 @@ void VideoEncoder::DrainSyncOutput() {
 }
 
 static bool DetectAnnexBKeyframe(VideoCodec codec, const uint8_t* data, size_t len) {
-    if (codec == VideoCodec::AV1) {
+    if (codec == VideoCodec::AV1 || !data || len < 5) {
         return false; // Rely on MFSampleExtension_CleanPoint for AV1
     }
-    for (size_t i = 0; i + 4 < len; ++i) {
+    // Parameter sets (VPS/SPS/PPS) and IDR slice NAL headers always appear at the
+    // start of an Annex-B access unit; cap scan to 1024 bytes instead of scanning 100KB P-frames!
+    const size_t scanLimit = std::min<size_t>(len, 1024);
+    for (size_t i = 0; i + 4 < scanLimit; ++i) {
+        if (data[i] != 0 || data[i + 1] != 0) continue;
         size_t scLen = 0;
-        if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1) {
+        if (data[i + 2] == 1) {
             scLen = 3;
-        } else if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 0 && data[i + 3] == 1) {
+        } else if (data[i + 2] == 0 && data[i + 3] == 1) {
             scLen = 4;
         }
         if (scLen > 0) {
@@ -774,11 +809,14 @@ static bool DetectAnnexBKeyframe(VideoCodec codec, const uint8_t* data, size_t l
     return false;
 }
 
-void VideoEncoder::MaybeExtractCodecHeader(const std::vector<uint8_t>& bytes, bool isKey) {
-    if (!isKey || cfg_.codec == VideoCodec::AV1) return;
+void VideoEncoder::MaybeExtractCodecHeader(const uint8_t* bytes, size_t n, bool isKey) {
+    if (!isKey || cfg_.codec == VideoCodec::AV1 || hasSequenceHeader_.load(std::memory_order_relaxed)) return;
 
     std::lock_guard<std::mutex> lk(metaMu_);
-    if (!sequenceHeader_.empty()) return;
+    if (!sequenceHeader_.empty()) {
+        hasSequenceHeader_.store(true, std::memory_order_relaxed);
+        return;
+    }
 
     // Refresh outputType_ from MFT in case it populated MF_MT_MPEG_SEQUENCE_HEADER after first frame.
     ComPtr<IMFMediaType> curOut;
@@ -788,19 +826,20 @@ void VideoEncoder::MaybeExtractCodecHeader(const std::vector<uint8_t>& bytes, bo
             sequenceHeader_.resize(blobLen);
             curOut->GetBlob(MF_MT_MPEG_SEQUENCE_HEADER, sequenceHeader_.data(), blobLen, nullptr);
             outputType_ = curOut;
+            hasSequenceHeader_.store(true, std::memory_order_relaxed);
             return;
         }
     }
 
     // Parse Annex-B NAL units for SPS/PPS (H.264: 7,8) or VPS/SPS/PPS (HEVC: 32,33,34).
     std::vector<size_t> starts;
-    const size_t n = bytes.size();
-    for (size_t i = 0; i + 3 < n; ++i) {
+    const size_t scanN = std::min<size_t>(n, 4096);
+    for (size_t i = 0; i + 3 < scanN; ++i) {
         if (bytes[i] == 0 && bytes[i + 1] == 0) {
             if (bytes[i + 2] == 1) {
                 starts.push_back(i);
                 i += 2;
-            } else if (i + 4 < n && bytes[i + 2] == 0 && bytes[i + 3] == 1) {
+            } else if (i + 4 < scanN && bytes[i + 2] == 0 && bytes[i + 3] == 1) {
                 starts.push_back(i);
                 i += 3;
             }
@@ -810,7 +849,7 @@ void VideoEncoder::MaybeExtractCodecHeader(const std::vector<uint8_t>& bytes, bo
     std::vector<uint8_t> hdr;
     for (size_t s = 0; s < starts.size(); ++s) {
         size_t pos = starts[s];
-        size_t nextPos = (s + 1 < starts.size()) ? starts[s + 1] : n;
+        size_t nextPos = (s + 1 < starts.size()) ? starts[s + 1] : scanN;
         size_t scLen = (bytes[pos + 2] == 1) ? 3 : 4;
         if (pos + scLen >= nextPos) continue;
         uint8_t b = bytes[pos + scLen];
@@ -823,7 +862,7 @@ void VideoEncoder::MaybeExtractCodecHeader(const std::vector<uint8_t>& bytes, bo
             isParam = (nal == 32 || nal == 33 || nal == 34);
         }
         if (isParam) {
-            hdr.insert(hdr.end(), bytes.begin() + pos, bytes.begin() + nextPos);
+            hdr.insert(hdr.end(), bytes + pos, bytes + nextPos);
         }
     }
 
@@ -833,6 +872,7 @@ void VideoEncoder::MaybeExtractCodecHeader(const std::vector<uint8_t>& bytes, bo
             outputType_->SetBlob(MF_MT_MPEG_SEQUENCE_HEADER, sequenceHeader_.data(),
                                  static_cast<UINT32>(sequenceHeader_.size()));
         }
+        hasSequenceHeader_.store(true, std::memory_order_relaxed);
     }
 }
 
@@ -845,7 +885,11 @@ bool VideoEncoder::ExtractAndEmitSample(IMFSample* sample) {
     if (FAILED(contiguous->Lock(&data, nullptr, &curLen))) return false;
 
     EncodedPacket pkt;
-    pkt.data.assign(data, data + curLen);
+    if (bufferAlloc_) {
+        pkt.data = bufferAlloc_(data, curLen);
+    } else {
+        pkt.data.assign(data, data + curLen);
+    }
     contiguous->Unlock();
 
     LONGLONG pts = 0;
@@ -860,9 +904,16 @@ bool VideoEncoder::ExtractAndEmitSample(IMFSample* sample) {
 
     UINT32 cleanPoint = 0;
     sample->GetUINT32(MFSampleExtension_CleanPoint, &cleanPoint);
-    pkt.isKeyframe = (cleanPoint != 0) || DetectAnnexBKeyframe(cfg_.codec, pkt.data.data(), pkt.data.size());
+    if (cleanPoint != 0) {
+        mftSetsCleanPoint_ = true;
+        pkt.isKeyframe = true;
+    } else {
+        pkt.isKeyframe = mftSetsCleanPoint_ ? false : DetectAnnexBKeyframe(cfg_.codec, pkt.data.data(), pkt.data.size());
+    }
 
-    MaybeExtractCodecHeader(pkt.data, pkt.isKeyframe);
+    if (pkt.isKeyframe && !hasSequenceHeader_.load(std::memory_order_relaxed)) {
+        MaybeExtractCodecHeader(pkt.data.data(), pkt.data.size(), true);
+    }
 
     if (onPacket_) {
         onPacket_(std::move(pkt));

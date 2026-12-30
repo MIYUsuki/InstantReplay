@@ -30,17 +30,34 @@ void ReplayEngine::UpdateAudioVolumes(int sysVolumePct, int micVolumePct) {
     micAudio_.SetVolumePct(micVolumePct);
 }
 
+void ReplayEngine::UpdateMicDsp(int hpfHz, int noiseGateDb) {
+    cfg_.micHpfHz = std::clamp(hpfHz, 0, 300);
+    cfg_.micNoiseGateDb = std::clamp(noiseGateDb, -80, 0);
+    micAudio_.SetMicDsp(cfg_.micHpfHz, cfg_.micNoiseGateDb);
+}
+
+void ReplayEngine::SetMicMuted(bool muted) {
+    micAudio_.SetMuted(muted);
+}
+
+bool ReplayEngine::ToggleMicMute() {
+    const bool next = !micAudio_.IsMuted();
+    micAudio_.SetMuted(next);
+    return next;
+}
+
 bool ReplayEngine::Start(const AppConfig& cfg, std::wstring& errOut, bool forceWgc) {
     Stop();
     cfg_ = cfg;
     warningMsg_.clear();
 
+    const int maxBufSec = std::max(cfg_.replayDurationSec, cfg_.shortReplayDurationSec);
     videoRing_.Clear();
     sysAudioRing_.Clear();
     micAudioRing_.Clear();
-    videoRing_.SetMaxDurationSec(cfg_.replayDurationSec);
-    sysAudioRing_.SetMaxDurationSec(cfg_.replayDurationSec);
-    micAudioRing_.SetMaxDurationSec(cfg_.replayDurationSec);
+    videoRing_.SetMaxDurationSec(maxBufSec);
+    sysAudioRing_.SetMaxDurationSec(maxBufSec);
+    micAudioRing_.SetMaxDurationSec(maxBufSec);
 
     if (!dxgi_.Initialize(cfg_.monitorIndex, cfg_.resolution, errOut, forceWgc)) {
         return false;
@@ -63,7 +80,11 @@ bool ReplayEngine::Start(const AppConfig& cfg, std::wstring& errOut, bool forceW
         videoRing_.Push(std::move(pkt));
     };
 
-    if (!videoEnc_.Initialize(encCfg, dxgi_.GetDevice(), onVideoPacket, errOut)) {
+    auto videoBufAlloc = [this](const uint8_t* src, size_t len) {
+        return videoRing_.AcquireBuffer(src, len);
+    };
+
+    if (!videoEnc_.Initialize(encCfg, dxgi_.GetDevice(), onVideoPacket, errOut, videoBufAlloc)) {
         dxgi_.Shutdown();
         return false;
     }
@@ -74,18 +95,24 @@ bool ReplayEngine::Start(const AppConfig& cfg, std::wstring& errOut, bool forceW
         if (!sysAudio_.Start(true, cfg_.systemAudioDeviceId, cfg_.audioBitrateKbps,
                              cfg_.systemAudioVolumePct,
                              [this](EncodedPacket&& pkt) { sysAudioRing_.Push(std::move(pkt)); },
-                             aErr)) {
+                             aErr,
+                             0,
+                             0,
+                             [this](const uint8_t* src, size_t len) { return sysAudioRing_.AcquireBuffer(src, len); })) {
             warningMsg_ += L"系统声音未启动(" + aErr + L") ";
         }
     }
 
-    // Start Audio Track 2: Microphone (WASAPI Capture)
+    // Start Audio Track 2: Microphone (WASAPI Capture + lightweight HPF/Noise Gate DSP)
     if (cfg_.enableMicAudio) {
         std::wstring aErr;
         if (!micAudio_.Start(false, cfg_.micAudioDeviceId, cfg_.audioBitrateKbps,
                              cfg_.micAudioVolumePct,
                              [this](EncodedPacket&& pkt) { micAudioRing_.Push(std::move(pkt)); },
-                             aErr)) {
+                             aErr,
+                             cfg_.micHpfHz,
+                             cfg_.micNoiseGateDb,
+                             [this](const uint8_t* src, size_t len) { return micAudioRing_.AcquireBuffer(src, len); })) {
             warningMsg_ += L"麦克风未启动(" + aErr + L") ";
         }
     }
@@ -133,6 +160,7 @@ void ReplayEngine::VideoCaptureLoop() {
 
     std::vector<uint8_t> cpuNv12Buf;
     const bool zeroCopy = videoEnc_.UsesZeroCopyGpu();
+    bool gotFirstFrame = false;
 
     while (running_.load()) {
         const int64_t now = Now100ns();
@@ -152,7 +180,10 @@ void ReplayEngine::VideoCaptureLoop() {
         const int64_t framePts = Now100ns();
         ComPtr<ID3D11Texture2D> nv12Tex;
         bool isNewDesktop = false;
-        if (dxgi_.AcquireNv12Frame(2, nv12Tex, isNewDesktop) && nv12Tex) {
+        // Zero-timeout poll after initial frame: we already waited precisely on the high-res timer!
+        const UINT acqTimeout = gotFirstFrame ? 0 : 16;
+        if (dxgi_.AcquireNv12Frame(acqTimeout, nv12Tex, isNewDesktop) && nv12Tex) {
+            gotFirstFrame = true;
             if (zeroCopy) {
                 videoEnc_.SubmitGpuFrame(nv12Tex.Get(), framePts, frameInterval);
             } else {
@@ -197,13 +228,17 @@ void ReplayEngine::VideoCaptureLoop() {
     CoUninitialize();
 }
 
-ReplaySaveRequest ReplayEngine::BuildSaveRequest(const std::wstring& outputPath) {
+ReplaySaveRequest ReplayEngine::BuildSaveRequest(const std::wstring& outputPath, int durationSecOverride) {
     ReplaySaveRequest req;
-    req.outputPath = outputPath.empty() ? FormatOutputFilePath(cfg_) : outputPath;
+    const int saveDurationSec = (durationSecOverride > 0) ? durationSecOverride : cfg_.replayDurationSec;
+    std::wstring detectedGame;
+    req.outputPath = outputPath.empty() ? FormatOutputFilePath(cfg_, &detectedGame) : outputPath;
+    req.gameName = detectedGame;
+    req.requestedDurationSec = saveDurationSec;
     req.videoMediaType = videoEnc_.GetOutputMediaType();
 
     int64_t startPts = 0, endPts = 0;
-    req.videoPackets = videoRing_.SnapshotVideo(cfg_.replayDurationSec, startPts, endPts);
+    req.videoPackets = videoRing_.SnapshotVideo(saveDurationSec, startPts, endPts);
     req.basePts100ns = startPts;
     req.audioTrackMode = cfg_.audioTrackMode;
     req.audioBitrateKbps = cfg_.audioBitrateKbps;
@@ -223,7 +258,7 @@ ReplaySaveRequest ReplayEngine::BuildSaveRequest(const std::wstring& outputPath)
     return req;
 }
 
-ReplaySaveResult ReplayEngine::SaveReplaySync(const std::wstring& customOutputPath) {
+ReplaySaveResult ReplayEngine::SaveReplaySync(const std::wstring& customOutputPath, int durationSecOverride) {
     ReplaySaveResult res;
     if (!running_.load()) {
         res.errorMessage = L"即时重放尚未启动。";
@@ -235,20 +270,20 @@ ReplaySaveResult ReplayEngine::SaveReplaySync(const std::wstring& customOutputPa
         return res;
     }
 
-    ReplaySaveRequest req = BuildSaveRequest(customOutputPath);
+    ReplaySaveRequest req = BuildSaveRequest(customOutputPath, durationSecOverride);
     res = SaveReplayToMp4(req);
     saving_.store(false);
     return res;
 }
 
-bool ReplayEngine::TriggerSaveAsync(const std::wstring& customOutputPath) {
+bool ReplayEngine::TriggerSaveAsync(const std::wstring& customOutputPath, int durationSecOverride) {
     if (!running_.load()) return false;
     bool expected = false;
     if (!saving_.compare_exchange_strong(expected, true)) {
         return false;
     }
 
-    ReplaySaveRequest req = BuildSaveRequest(customOutputPath);
+    ReplaySaveRequest req = BuildSaveRequest(customOutputPath, durationSecOverride);
 
     std::lock_guard<std::mutex> lk(saveThreadMu_);
     if (saveThread_.joinable()) {
@@ -286,6 +321,7 @@ EngineStats ReplayEngine::GetStats() const {
     s.activeEncoderName = videoEnc_.GetActiveEncoderName();
     s.sysAudioActive = sysAudio_.IsRunning();
     s.micAudioActive = micAudio_.IsRunning();
+    s.micMuted = micAudio_.IsMuted();
     s.sysAudioDevice = sysAudio_.GetActiveDeviceName();
     s.micAudioDevice = micAudio_.GetActiveDeviceName();
     s.warningMessage = warningMsg_;

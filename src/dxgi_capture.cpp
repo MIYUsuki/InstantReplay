@@ -72,17 +72,30 @@ void DxgiCapture::Shutdown() {
         nv12OutViews_[i].Reset();
         nv12Pool_[i].Reset();
     }
+    convSampler_.Reset();
+    convCb_.Reset();
+    convPs_.Reset();
+    convVs_.Reset();
+    sdrConvertRtv_.Reset();
+    sdrConvertTex_.Reset();
+    desktopSrv_.Reset();
     bgraInputView_.Reset();
-    lastDesktopBgra_.Reset();
+    lastDesktopTex_.Reset();
     videoProcessor_.Reset();
     vpEnum_.Reset();
+    videoContext1_.Reset();
     videoContext_.Reset();
     videoDevice_.Reset();
     output1_.Reset();
     adapter_.Reset();
     context_.Reset();
     device_.Reset();
+    lastDesktopSpec_ = {};
     hasDesktopFrame_ = false;
+    hasValidNv12_ = false;
+    lastValidNv12Idx_ = 0;
+    useShaderConvert_ = false;
+    outputIsHdr_ = false;
     useWgc_ = false;
     deviceVendorId_ = 0;
 }
@@ -182,7 +195,7 @@ bool DxgiCapture::Initialize(int monitorIndex, OutputResolution targetRes, std::
     // or access errors, automatically fall back to Windows.Graphics.Capture (WGC) on GPU!
     std::wstring duplErr;
     HRESULT duplHr = S_OK;
-    if (forceWgc || !InitDuplication(duplErr, duplHr)) {
+    if (forceWgc || !InitDuplication(duplErr, duplHr, true)) {
         if (forceWgc) {
             duplHr = DXGI_ERROR_UNSUPPORTED;
             duplErr = L"forced WGC";
@@ -245,7 +258,7 @@ bool DxgiCapture::Initialize(int monitorIndex, OutputResolution targetRes, std::
     return true;
 }
 
-bool DxgiCapture::InitDuplication(std::wstring& errOut, HRESULT& outHr) {
+bool DxgiCapture::InitDuplication(std::wstring& errOut, HRESULT& outHr, bool updateInitialSize) {
     ReleaseDuplication();
     SetThreadPerMonitorV2Dpi();
 
@@ -291,11 +304,13 @@ bool DxgiCapture::InitDuplication(std::wstring& errOut, HRESULT& outHr) {
         return false;
     }
 
-    DXGI_OUTDUPL_DESC duplDesc{};
-    duplication_->GetDesc(&duplDesc);
-    if (duplDesc.ModeDesc.Width > 0 && duplDesc.ModeDesc.Height > 0) {
-        captureWidth_ = static_cast<int>(duplDesc.ModeDesc.Width);
-        captureHeight_ = static_cast<int>(duplDesc.ModeDesc.Height);
+    if (updateInitialSize) {
+        DXGI_OUTDUPL_DESC duplDesc{};
+        duplication_->GetDesc(&duplDesc);
+        if (duplDesc.ModeDesc.Width > 0 && duplDesc.ModeDesc.Height > 0) {
+            captureWidth_ = static_cast<int>(duplDesc.ModeDesc.Width);
+            captureHeight_ = static_cast<int>(duplDesc.ModeDesc.Height);
+        }
     }
     return true;
 }
@@ -422,6 +437,10 @@ bool DxgiCapture::AcquireWgcFrame(bool& outNewDesktopFrame) {
     }
 
     if (latest) {
+        ABI::Windows::Graphics::SizeInt32 contentSize{};
+        bool hasContentSize = SUCCEEDED(latest->get_ContentSize(&contentSize)) &&
+                              contentSize.Width > 0 && contentSize.Height > 0;
+
         ComPtr<ABI::Windows::Graphics::DirectX::Direct3D11::IDirect3DSurface> surf;
         if (SUCCEEDED(latest->get_Surface(&surf)) && surf) {
             ComPtr<Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess> access;
@@ -429,17 +448,29 @@ bool DxgiCapture::AcquireWgcFrame(bool& outNewDesktopFrame) {
             if (SUCCEEDED(surf.As(&access)) && SUCCEEDED(access->GetInterface(IID_PPV_ARGS(&frameTex))) && frameTex) {
                 D3D11_TEXTURE2D_DESC td{};
                 frameTex->GetDesc(&td);
-                if (static_cast<int>(td.Width) == captureWidth_ && static_cast<int>(td.Height) == captureHeight_) {
-                    context_->CopyResource(lastDesktopBgra_.Get(), frameTex.Get());
-                } else {
-                    D3D11_BOX box{ 0, 0, 0,
-                                   std::min<UINT>(td.Width, static_cast<UINT>(captureWidth_)),
-                                   std::min<UINT>(td.Height, static_cast<UINT>(captureHeight_)),
-                                   1 };
-                    context_->CopySubresourceRegion(lastDesktopBgra_.Get(), 0, 0, 0, 0, frameTex.Get(), 0, &box);
+                const CaptureSurfaceSpec incoming{ td.Width, td.Height, td.Format };
+                if (NeedsCaptureSurfaceRebuild(lastDesktopSpec_, incoming)) {
+                    std::wstring rebuildErr;
+                    if (!RebuildInputPipeline(incoming, rebuildErr)) {
+                        LogDebug(L"WGC RebuildInputPipeline failed: " + rebuildErr);
+                    }
                 }
-                hasDesktopFrame_ = true;
-                outNewDesktopFrame = true;
+                if (lastDesktopTex_ && lastDesktopSpec_ == incoming) {
+                    context_->CopyResource(lastDesktopTex_.Get(), frameTex.Get());
+                    hasDesktopFrame_ = true;
+                    outNewDesktopFrame = true;
+                }
+
+                // If monitor resolution changed in WGC, resize FramePool for upcoming frames.
+                if (hasContentSize &&
+                    (contentSize.Width != static_cast<INT32>(td.Width) ||
+                     contentSize.Height != static_cast<INT32>(td.Height))) {
+                    wgc_->framePool->Recreate(
+                        wgc_->device.Get(),
+                        ABI::Windows::Graphics::DirectX::DirectXPixelFormat_B8G8R8A8UIntNormalized,
+                        2,
+                        contentSize);
+                }
             }
         }
         ComPtr<ABI::Windows::Foundation::IClosable> c;
@@ -449,22 +480,238 @@ bool DxgiCapture::AcquireWgcFrame(bool& outNewDesktopFrame) {
     return hasDesktopFrame_;
 }
 
-bool DxgiCapture::InitVideoProcessor(std::wstring& errOut) {
-    HRESULT hr = device_.As(&videoDevice_);
-    if (FAILED(hr)) {
-        errOut = L"QueryInterface(ID3D11VideoDevice) 失败: " + FormatHResult(hr);
+bool DxgiCapture::QueryOutputHdrState() {
+    if (!output1_) return false;
+    ComPtr<IDXGIOutput6> output6;
+    if (SUCCEEDED(output1_.As(&output6))) {
+        DXGI_OUTPUT_DESC1 desc1{};
+        if (SUCCEEDED(output6->GetDesc1(&desc1))) {
+            return desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+        }
+    }
+    return false;
+}
+
+bool DxgiCapture::EnsureNv12Pool(std::wstring& errOut) {
+    if (nv12Pool_[0]) return true;
+
+    D3D11_TEXTURE2D_DESC nv12Desc{};
+    nv12Desc.Width = static_cast<UINT>(outputWidth_);
+    nv12Desc.Height = static_cast<UINT>(outputHeight_);
+    nv12Desc.MipLevels = 1;
+    nv12Desc.ArraySize = 1;
+    nv12Desc.Format = DXGI_FORMAT_NV12;
+    nv12Desc.SampleDesc.Count = 1;
+    nv12Desc.Usage = D3D11_USAGE_DEFAULT;
+    nv12Desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+
+    for (int i = 0; i < kNv12PoolSize; ++i) {
+        HRESULT hr = device_->CreateTexture2D(&nv12Desc, nullptr, &nv12Pool_[i]);
+        if (FAILED(hr)) {
+            errOut = L"创建 NV12 GPU 纹理池失败: " + FormatHResult(hr);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool DxgiCapture::InitShaderFallback(std::wstring& errOut) {
+    if (convVs_ && convPs_ && convCb_ && convSampler_) {
+        return true;
+    }
+
+    using PfnD3DCompile = HRESULT(WINAPI*)(
+        LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*, ID3DInclude*,
+        LPCSTR, LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**);
+
+    static HMODULE s_d3dComp = LoadLibraryW(L"d3dcompiler_47.dll");
+    auto pD3DCompile = s_d3dComp
+        ? reinterpret_cast<PfnD3DCompile>(GetProcAddress(s_d3dComp, "D3DCompile"))
+        : nullptr;
+    if (!pD3DCompile) {
+        errOut = L"无法加载 d3dcompiler_47.dll 进行 HDR 着色器回退转换。";
         return false;
     }
-    hr = context_.As(&videoContext_);
-    if (FAILED(hr)) {
-        errOut = L"QueryInterface(ID3D11VideoContext) 失败: " + FormatHResult(hr);
+
+    static const char kVsSrc[] =
+        "struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
+        "VSOut main(uint id : SV_VertexID) {\n"
+        "    VSOut o;\n"
+        "    o.uv = float2((id << 1) & 2, id & 2);\n"
+        "    o.pos = float4(o.uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);\n"
+        "    return o;\n"
+        "}\n";
+
+    static const char kPsSrc[] =
+        "Texture2D srcTex : register(t0);\n"
+        "SamplerState srcSamp : register(s0);\n"
+        "cbuffer ConvParams : register(b0) { uint mode; uint p0; uint p1; uint p2; };\n"
+        "float3 LinearToSrgb(float3 c) {\n"
+        "    c = saturate(c);\n"
+        "    return (c <= 0.0031308) ? (c * 12.92) : (1.055 * pow(c, 1.0 / 2.4) - 0.055);\n"
+        "}\n"
+        "float3 PqToLinear(float3 pq) {\n"
+        "    const float m1 = 0.1593017578125;\n"
+        "    const float m2 = 78.84375;\n"
+        "    const float c1 = 0.8359375;\n"
+        "    const float c2 = 18.8515625;\n"
+        "    const float c3 = 18.6875;\n"
+        "    float3 p = pow(max(pq, 0.0), 1.0 / m2);\n"
+        "    float3 num = max(p - c1, 0.0);\n"
+        "    float3 den = max(c2 - c3 * p, 1e-6);\n"
+        "    return pow(num / den, 1.0 / m1) * 125.0;\n"
+        "}\n"
+        "float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {\n"
+        "    float4 c = srcTex.Sample(srcSamp, uv);\n"
+        "    if (mode == 1) {\n"
+        "        float3 lin = max(c.rgb, 0.0);\n"
+        "        float3 mapped = lin / (1.0 + max(lin - 0.75, 0.0) * 0.5);\n"
+        "        return float4(LinearToSrgb(mapped), 1.0);\n"
+        "    } else if (mode == 2) {\n"
+        "        float3 lin = PqToLinear(saturate(c.rgb)) * 0.4;\n"
+        "        float3 mapped = lin / (1.0 + lin);\n"
+        "        return float4(LinearToSrgb(mapped), 1.0);\n"
+        "    }\n"
+        "    return float4(saturate(c.rgb), 1.0);\n"
+        "}\n";
+
+    ComPtr<ID3DBlob> vsBlob, psBlob, errBlob;
+    HRESULT hr = pD3DCompile(kVsSrc, sizeof(kVsSrc) - 1, "ir_conv_vs", nullptr, nullptr,
+                             "main", "vs_5_0", 0, 0, &vsBlob, &errBlob);
+    if (FAILED(hr) || !vsBlob) {
+        errOut = L"编译 HDR 转换顶点着色器失败: " + FormatHResult(hr);
         return false;
+    }
+    hr = pD3DCompile(kPsSrc, sizeof(kPsSrc) - 1, "ir_conv_ps", nullptr, nullptr,
+                     "main", "ps_5_0", 0, 0, &psBlob, &errBlob);
+    if (FAILED(hr) || !psBlob) {
+        errOut = L"编译 HDR 转换像素着色器失败: " + FormatHResult(hr);
+        return false;
+    }
+
+    hr = device_->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &convVs_);
+    if (FAILED(hr)) {
+        errOut = L"CreateVertexShader 失败: " + FormatHResult(hr);
+        return false;
+    }
+    hr = device_->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, &convPs_);
+    if (FAILED(hr)) {
+        errOut = L"CreatePixelShader 失败: " + FormatHResult(hr);
+        return false;
+    }
+
+    D3D11_BUFFER_DESC cbd{};
+    cbd.ByteWidth = 16;
+    cbd.Usage = D3D11_USAGE_DEFAULT;
+    cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    hr = device_->CreateBuffer(&cbd, nullptr, &convCb_);
+    if (FAILED(hr)) {
+        errOut = L"CreateBuffer(ConvParams) 失败: " + FormatHResult(hr);
+        return false;
+    }
+
+    D3D11_SAMPLER_DESC sd{};
+    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+    sd.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sd.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    hr = device_->CreateSamplerState(&sd, &convSampler_);
+    if (FAILED(hr)) {
+        errOut = L"CreateSamplerState 失败: " + FormatHResult(hr);
+        return false;
+    }
+    return true;
+}
+
+bool DxgiCapture::RunShaderConvertPass() {
+    if (!convVs_ || !convPs_ || !convCb_ || !desktopSrv_ || !sdrConvertRtv_) return false;
+
+    UINT params[4] = { 0, 0, 0, 0 };
+    if (lastDesktopSpec_.format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+        params[0] = 1; // scRGB linear FP16
+    } else if (lastDesktopSpec_.format == DXGI_FORMAT_R10G10B10A2_UNORM && outputIsHdr_) {
+        params[0] = 2; // HDR10 PQ
+    }
+    context_->UpdateSubresource(convCb_.Get(), 0, nullptr, params, 0, 0);
+
+    D3D11_VIEWPORT vp{};
+    vp.Width = static_cast<FLOAT>(lastDesktopSpec_.width);
+    vp.Height = static_cast<FLOAT>(lastDesktopSpec_.height);
+    vp.MinDepth = 0.0f;
+    vp.MaxDepth = 1.0f;
+
+    ID3D11RenderTargetView* rtv = sdrConvertRtv_.Get();
+    ID3D11ShaderResourceView* srv = desktopSrv_.Get();
+    ID3D11Buffer* cb = convCb_.Get();
+    ID3D11SamplerState* samp = convSampler_.Get();
+
+    context_->IASetInputLayout(nullptr);
+    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context_->RSSetViewports(1, &vp);
+    context_->OMSetRenderTargets(1, &rtv, nullptr);
+    context_->VSSetShader(convVs_.Get(), nullptr, 0);
+    context_->PSSetShader(convPs_.Get(), nullptr, 0);
+    context_->PSSetConstantBuffers(0, 1, &cb);
+    context_->PSSetShaderResources(0, 1, &srv);
+    context_->PSSetSamplers(0, 1, &samp);
+    context_->Draw(3, 0);
+
+    // Unbind SRV & RTV cleanly to avoid resource hazards with VideoProcessor.
+    ID3D11ShaderResourceView* nullSrv = nullptr;
+    ID3D11RenderTargetView* nullRtv = nullptr;
+    context_->PSSetShaderResources(0, 1, &nullSrv);
+    context_->OMSetRenderTargets(1, &nullRtv, nullptr);
+    return true;
+}
+
+bool DxgiCapture::RebuildInputPipeline(const CaptureSurfaceSpec& spec, std::wstring& errOut, bool forceShaderFallback) {
+    if (spec.width == 0 || spec.height == 0 || spec.format == DXGI_FORMAT_UNKNOWN) {
+        errOut = L"无效的捕获表面参数。";
+        return false;
+    }
+
+    outputIsHdr_ = QueryOutputHdrState();
+
+    // Release old input-dependent views/textures and VideoProcessor bound to old dimensions.
+    bgraInputView_.Reset();
+    desktopSrv_.Reset();
+    sdrConvertRtv_.Reset();
+    sdrConvertTex_.Reset();
+    lastDesktopTex_.Reset();
+    for (int i = 0; i < kNv12PoolSize; ++i) {
+        nv12OutViews_[i].Reset();
+    }
+    videoProcessor_.Reset();
+    vpEnum_.Reset();
+    useShaderConvert_ = false;
+
+    captureWidth_ = static_cast<int>(spec.width);
+    captureHeight_ = static_cast<int>(spec.height);
+
+    // Create persistent desktop copy texture matching exact incoming dimensions & DXGI format.
+    D3D11_TEXTURE2D_DESC texDesc{};
+    texDesc.Width = spec.width;
+    texDesc.Height = spec.height;
+    texDesc.MipLevels = 1;
+    texDesc.ArraySize = 1;
+    texDesc.Format = spec.format;
+    texDesc.SampleDesc.Count = 1;
+    texDesc.Usage = D3D11_USAGE_DEFAULT;
+    texDesc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    HRESULT hr = device_->CreateTexture2D(&texDesc, nullptr, &lastDesktopTex_);
+    if (FAILED(hr)) {
+        texDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        hr = device_->CreateTexture2D(&texDesc, nullptr, &lastDesktopTex_);
+        if (FAILED(hr)) {
+            errOut = L"创建桌面缓存纹理失败: " + FormatHResult(hr);
+            return false;
+        }
     }
 
     D3D11_VIDEO_PROCESSOR_CONTENT_DESC contentDesc{};
     contentDesc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
-    contentDesc.InputWidth = static_cast<UINT>(captureWidth_);
-    contentDesc.InputHeight = static_cast<UINT>(captureHeight_);
+    contentDesc.InputWidth = spec.width;
+    contentDesc.InputHeight = spec.height;
     contentDesc.OutputWidth = static_cast<UINT>(outputWidth_);
     contentDesc.OutputHeight = static_cast<UINT>(outputHeight_);
     contentDesc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
@@ -480,7 +727,97 @@ bool DxgiCapture::InitVideoProcessor(std::wstring& errOut) {
         return false;
     }
 
-    // Configure color space: full-range sRGB input -> BT.709 studio/video range NV12 output.
+    if (!EnsureNv12Pool(errOut)) {
+        return false;
+    }
+
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC outViewDesc{};
+    outViewDesc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+    outViewDesc.Texture2D.MipSlice = 0;
+    for (int i = 0; i < kNv12PoolSize; ++i) {
+        hr = videoDevice_->CreateVideoProcessorOutputView(nv12Pool_[i].Get(), vpEnum_.Get(), &outViewDesc, &nv12OutViews_[i]);
+        if (FAILED(hr)) {
+            errOut = L"CreateVideoProcessorOutputView 失败: " + FormatHResult(hr);
+            return false;
+        }
+    }
+
+    const DXGI_COLOR_SPACE_TYPE inColorSpace = InferInputColorSpace(spec.format, outputIsHdr_);
+    const DXGI_COLOR_SPACE_TYPE outColorSpace = DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709;
+
+    // Check whether hardware VideoProcessor supports direct input conversion from spec.format.
+    bool directVpOk = !forceShaderFallback;
+    if (directVpOk) {
+        UINT fmtSupport = 0;
+        if (FAILED(vpEnum_->CheckVideoProcessorFormat(spec.format, &fmtSupport)) ||
+            (fmtSupport & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT) == 0) {
+            directVpOk = false;
+        }
+    }
+    if (directVpOk && videoContext1_) {
+        ComPtr<ID3D11VideoProcessorEnumerator1> vpEnum1;
+        if (SUCCEEDED(vpEnum_.As(&vpEnum1))) {
+            BOOL convSupported = FALSE;
+            if (SUCCEEDED(vpEnum1->CheckVideoProcessorFormatConversion(
+                    spec.format, inColorSpace, DXGI_FORMAT_NV12, outColorSpace, &convSupported)) &&
+                !convSupported) {
+                directVpOk = false;
+            }
+        }
+    }
+
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC inViewDesc{};
+    inViewDesc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+    inViewDesc.Texture2D.MipSlice = 0;
+
+    if (directVpOk) {
+        hr = videoDevice_->CreateVideoProcessorInputView(lastDesktopTex_.Get(), vpEnum_.Get(), &inViewDesc, &bgraInputView_);
+        if (FAILED(hr)) {
+            directVpOk = false;
+        }
+    }
+
+    DXGI_COLOR_SPACE_TYPE effectiveStreamCs = inColorSpace;
+    if (!directVpOk) {
+        // Fallback: GPU shader converts HDR/exotic format -> B8G8R8A8_UNORM SDR intermediate, then VP -> NV12.
+        if (!InitShaderFallback(errOut)) {
+            return false;
+        }
+        hr = device_->CreateShaderResourceView(lastDesktopTex_.Get(), nullptr, &desktopSrv_);
+        if (FAILED(hr)) {
+            errOut = L"CreateShaderResourceView(desktop) 失败: " + FormatHResult(hr);
+            return false;
+        }
+
+        D3D11_TEXTURE2D_DESC sdrDesc{};
+        sdrDesc.Width = spec.width;
+        sdrDesc.Height = spec.height;
+        sdrDesc.MipLevels = 1;
+        sdrDesc.ArraySize = 1;
+        sdrDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        sdrDesc.SampleDesc.Count = 1;
+        sdrDesc.Usage = D3D11_USAGE_DEFAULT;
+        sdrDesc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        hr = device_->CreateTexture2D(&sdrDesc, nullptr, &sdrConvertTex_);
+        if (FAILED(hr)) {
+            errOut = L"创建 SDR 中间转换纹理失败: " + FormatHResult(hr);
+            return false;
+        }
+        hr = device_->CreateRenderTargetView(sdrConvertTex_.Get(), nullptr, &sdrConvertRtv_);
+        if (FAILED(hr)) {
+            errOut = L"CreateRenderTargetView(SDR) 失败: " + FormatHResult(hr);
+            return false;
+        }
+        hr = videoDevice_->CreateVideoProcessorInputView(sdrConvertTex_.Get(), vpEnum_.Get(), &inViewDesc, &bgraInputView_);
+        if (FAILED(hr)) {
+            errOut = L"CreateVideoProcessorInputView(SDR fallback) 失败: " + FormatHResult(hr);
+            return false;
+        }
+        useShaderConvert_ = true;
+        effectiveStreamCs = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    }
+
+    // Configure color-space metadata: prefer ID3D11VideoContext1 (HDR-aware), always set legacy fallback too.
     D3D11_VIDEO_PROCESSOR_COLOR_SPACE inCS{};
     inCS.RGB_Range = 0;      // Full range [0..255]
     inCS.YCbCr_Matrix = 1;   // BT.709
@@ -494,63 +831,50 @@ bool DxgiCapture::InitVideoProcessor(std::wstring& errOut) {
     outCS.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
     videoContext_->VideoProcessorSetOutputColorSpace(videoProcessor_.Get(), &outCS);
 
+    if (videoContext1_) {
+        videoContext1_->VideoProcessorSetStreamColorSpace1(videoProcessor_.Get(), 0, effectiveStreamCs);
+        videoContext1_->VideoProcessorSetOutputColorSpace1(videoProcessor_.Get(), outColorSpace);
+    }
+
     // Disable automatic post-processing features to keep GPU power/usage minimal.
     videoContext_->VideoProcessorSetStreamAutoProcessingMode(videoProcessor_.Get(), 0, FALSE);
 
-    // Persistent BGRA desktop copy texture (lets us release DXGI frame immediately and repeat on idle).
-    D3D11_TEXTURE2D_DESC bgraDesc{};
-    bgraDesc.Width = static_cast<UINT>(captureWidth_);
-    bgraDesc.Height = static_cast<UINT>(captureHeight_);
-    bgraDesc.MipLevels = 1;
-    bgraDesc.ArraySize = 1;
-    bgraDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    bgraDesc.SampleDesc.Count = 1;
-    bgraDesc.Usage = D3D11_USAGE_DEFAULT;
-    bgraDesc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-    hr = device_->CreateTexture2D(&bgraDesc, nullptr, &lastDesktopBgra_);
-    if (FAILED(hr)) {
-        errOut = L"创建桌面 BGRA 缓冲纹理失败: " + FormatHResult(hr);
-        return false;
-    }
+    // Pre-configure source/dest rects once per resolution change instead of every frame.
+    RECT srcRect{ 0, 0, captureWidth_, captureHeight_ };
+    RECT dstRect{ 0, 0, outputWidth_, outputHeight_ };
+    videoContext_->VideoProcessorSetStreamSourceRect(videoProcessor_.Get(), 0, TRUE, &srcRect);
+    videoContext_->VideoProcessorSetStreamDestRect(videoProcessor_.Get(), 0, TRUE, &dstRect);
+    videoContext_->VideoProcessorSetOutputTargetRect(videoProcessor_.Get(), TRUE, &dstRect);
 
-    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC inViewDesc{};
-    inViewDesc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
-    inViewDesc.Texture2D.MipSlice = 0;
-    hr = videoDevice_->CreateVideoProcessorInputView(lastDesktopBgra_.Get(), vpEnum_.Get(), &inViewDesc, &bgraInputView_);
-    if (FAILED(hr)) {
-        errOut = L"CreateVideoProcessorInputView 失败: " + FormatHResult(hr);
-        return false;
-    }
-
-    // Pool of NV12 GPU output textures (eliminates GPU stalls while encoder reads previous frame).
-    D3D11_TEXTURE2D_DESC nv12Desc{};
-    nv12Desc.Width = static_cast<UINT>(outputWidth_);
-    nv12Desc.Height = static_cast<UINT>(outputHeight_);
-    nv12Desc.MipLevels = 1;
-    nv12Desc.ArraySize = 1;
-    nv12Desc.Format = DXGI_FORMAT_NV12;
-    nv12Desc.SampleDesc.Count = 1;
-    nv12Desc.Usage = D3D11_USAGE_DEFAULT;
-    nv12Desc.BindFlags = D3D11_BIND_RENDER_TARGET;
-
-    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC outViewDesc{};
-    outViewDesc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
-    outViewDesc.Texture2D.MipSlice = 0;
-
-    for (int i = 0; i < kNv12PoolSize; ++i) {
-        hr = device_->CreateTexture2D(&nv12Desc, nullptr, &nv12Pool_[i]);
-        if (FAILED(hr)) {
-            errOut = L"创建 NV12 GPU 纹理池失败: " + FormatHResult(hr);
-            return false;
-        }
-        hr = videoDevice_->CreateVideoProcessorOutputView(nv12Pool_[i].Get(), vpEnum_.Get(), &outViewDesc, &nv12OutViews_[i]);
-        if (FAILED(hr)) {
-            errOut = L"CreateVideoProcessorOutputView 失败: " + FormatHResult(hr);
-            return false;
-        }
-    }
-
+    lastDesktopSpec_ = spec;
+    hasValidNv12_ = false;
+    wchar_t dbg[160];
+    swprintf_s(dbg, L"Capture input pipeline ready: %ux%u fmt=%u -> %dx%d NV12 (HDR=%d, shaderFallback=%d)",
+               spec.width, spec.height, static_cast<unsigned>(spec.format),
+               outputWidth_, outputHeight_, outputIsHdr_ ? 1 : 0, useShaderConvert_ ? 1 : 0);
+    LogDebug(dbg);
     return true;
+}
+
+bool DxgiCapture::InitVideoProcessor(std::wstring& errOut) {
+    HRESULT hr = device_.As(&videoDevice_);
+    if (FAILED(hr)) {
+        errOut = L"QueryInterface(ID3D11VideoDevice) 失败: " + FormatHResult(hr);
+        return false;
+    }
+    hr = context_.As(&videoContext_);
+    if (FAILED(hr)) {
+        errOut = L"QueryInterface(ID3D11VideoContext) 失败: " + FormatHResult(hr);
+        return false;
+    }
+    videoContext_.As(&videoContext1_);
+
+    const CaptureSurfaceSpec initialSpec{
+        static_cast<UINT>(captureWidth_),
+        static_cast<UINT>(captureHeight_),
+        DXGI_FORMAT_B8G8R8A8_UNORM
+    };
+    return RebuildInputPipeline(initialSpec, errOut);
 }
 
 bool DxgiCapture::AcquireNv12Frame(UINT timeoutMs, ComPtr<ID3D11Texture2D>& outNv12Tex, bool& outNewDesktopFrame) {
@@ -564,7 +888,7 @@ bool DxgiCapture::AcquireNv12Frame(UINT timeoutMs, ComPtr<ID3D11Texture2D>& outN
         if (!duplication_) {
             std::wstring err;
             HRESULT hrInit = S_OK;
-            if (!InitDuplication(err, hrInit)) {
+            if (!InitDuplication(err, hrInit, false)) {
                 Sleep(50);
                 return hasDesktopFrame_; // Keep repeating last frame if we already have one
             }
@@ -582,17 +906,29 @@ bool DxgiCapture::AcquireNv12Frame(UINT timeoutMs, ComPtr<ID3D11Texture2D>& outN
             ReleaseDuplication();
             std::wstring err;
             HRESULT hrInit = S_OK;
-            InitDuplication(err, hrInit);
+            InitDuplication(err, hrInit, false);
             if (!hasDesktopFrame_) return false;
         } else if (SUCCEEDED(hr)) {
-            ComPtr<ID3D11Texture2D> desktopTex;
-            if (SUCCEEDED(desktopRes.As(&desktopTex))) {
-                D3D11_TEXTURE2D_DESC td{};
-                desktopTex->GetDesc(&td);
-                if (static_cast<int>(td.Width) == captureWidth_ && static_cast<int>(td.Height) == captureHeight_) {
-                    context_->CopyResource(lastDesktopBgra_.Get(), desktopTex.Get());
-                    hasDesktopFrame_ = true;
-                    outNewDesktopFrame = true;
+            // Skip full-screen GPU texture copy on cursor-only metadata updates (LastPresentTime == 0)
+            // once we already have a valid desktop image.
+            const bool hasPixelUpdate = (frameInfo.LastPresentTime.QuadPart != 0) || !hasDesktopFrame_;
+            if (hasPixelUpdate) {
+                ComPtr<ID3D11Texture2D> desktopTex;
+                if (SUCCEEDED(desktopRes.As(&desktopTex)) && desktopTex) {
+                    D3D11_TEXTURE2D_DESC td{};
+                    desktopTex->GetDesc(&td);
+                    const CaptureSurfaceSpec incoming{ td.Width, td.Height, td.Format };
+                    if (NeedsCaptureSurfaceRebuild(lastDesktopSpec_, incoming)) {
+                        std::wstring rebuildErr;
+                        if (!RebuildInputPipeline(incoming, rebuildErr)) {
+                            LogDebug(L"DXGI RebuildInputPipeline failed: " + rebuildErr);
+                        }
+                    }
+                    if (lastDesktopTex_ && lastDesktopSpec_ == incoming) {
+                        context_->CopyResource(lastDesktopTex_.Get(), desktopTex.Get());
+                        hasDesktopFrame_ = true;
+                        outNewDesktopFrame = true;
+                    }
                 }
             }
             duplication_->ReleaseFrame();
@@ -605,25 +941,51 @@ bool DxgiCapture::AcquireNv12Frame(UINT timeoutMs, ComPtr<ID3D11Texture2D>& outN
         }
     }
 
-    // Run GPU-only BGRA -> NV12 conversion & scaling into the next texture in the pool.
+    // Fast path for static frames: reuse the already-converted GPU NV12 surface
+    // without running redundant Shader/VideoProcessorBlt passes!
+    if (!outNewDesktopFrame && hasValidNv12_ && nv12Pool_[lastValidNv12Idx_]) {
+        outNv12Tex = nv12Pool_[lastValidNv12Idx_];
+        return true;
+    }
+
+    if (useShaderConvert_ && outNewDesktopFrame) {
+        RunShaderConvertPass();
+    }
+
+    if (!videoProcessor_ || !bgraInputView_) {
+        return false;
+    }
+
+    // Run GPU-only color conversion & scaling into the next texture in the NV12 pool.
     int idx = nv12PoolIdx_;
     nv12PoolIdx_ = (nv12PoolIdx_ + 1) % kNv12PoolSize;
-
-    RECT srcRect{ 0, 0, captureWidth_, captureHeight_ };
-    RECT dstRect{ 0, 0, outputWidth_, outputHeight_ };
-    videoContext_->VideoProcessorSetStreamSourceRect(videoProcessor_.Get(), 0, TRUE, &srcRect);
-    videoContext_->VideoProcessorSetStreamDestRect(videoProcessor_.Get(), 0, TRUE, &dstRect);
-    videoContext_->VideoProcessorSetOutputTargetRect(videoProcessor_.Get(), TRUE, &dstRect);
+    if (!nv12OutViews_[idx]) {
+        return false;
+    }
 
     D3D11_VIDEO_PROCESSOR_STREAM stream{};
     stream.Enable = TRUE;
     stream.pInputSurface = bgraInputView_.Get();
 
     HRESULT hr = videoContext_->VideoProcessorBlt(videoProcessor_.Get(), nv12OutViews_[idx].Get(), 0, 1, &stream);
+    if (FAILED(hr) && !useShaderConvert_ && lastDesktopSpec_.format != DXGI_FORMAT_B8G8R8A8_UNORM) {
+        // Driver rejected direct HDR VideoProcessorBlt; preserve current frame and switch to GPU shader fallback.
+        ComPtr<ID3D11Texture2D> savedTex = lastDesktopTex_;
+        const CaptureSurfaceSpec curSpec = lastDesktopSpec_;
+        std::wstring fbErr;
+        if (RebuildInputPipeline(curSpec, fbErr, true) && savedTex && lastDesktopTex_) {
+            context_->CopyResource(lastDesktopTex_.Get(), savedTex.Get());
+            RunShaderConvertPass();
+            stream.pInputSurface = bgraInputView_.Get();
+            hr = videoContext_->VideoProcessorBlt(videoProcessor_.Get(), nv12OutViews_[idx].Get(), 0, 1, &stream);
+        }
+    }
     if (FAILED(hr)) {
         return false;
     }
 
+    lastValidNv12Idx_ = idx;
+    hasValidNv12_ = true;
     outNv12Tex = nv12Pool_[idx];
     return true;
 }
